@@ -388,7 +388,13 @@ static void test_owner_turn_local(void)
         assert(!local_submit(&f,1,0,&op));
         assert(op.admission == OPERATION_ADMISSION_STATUS_REJECTED_BUSY);
         assert(!local_submit(&f,5,1,&op));
+        assert(op.admission == OPERATION_ADMISSION_STATUS_REJECTED_BUSY);
     }
+    /* A wrong ID cannot bypass the turn either. ID-specific rejection is
+     * tested separately after admission is available. */
+    assert(!local_submit(&f,5,2,&op));
+    assert(op.admission == OPERATION_ADMISSION_STATUS_REJECTED_BUSY);
+    assert(f.tx.state == WIFI_TX_VALIDATED && !f.disk.writes);
     assert(wifi_owner_handoff_step(&f.owner,NULL) == WIFI_OWNER_STEP_PROMOTION);
     work(&f);
     r = local_call(&f,4,1); expect_success(&r,4,28,1);
@@ -404,10 +410,18 @@ static void test_owner_turn_local(void)
 static void test_local_cancel(void)
 {
     fixture_t f; init(&f);
-    wifi_owner_token_t token = start(&f,1); validate(&f,token);
+    wifi_owner_token_t token = start(&f,1);
+    /* Exercise the wrong-ID rejection while admission is open. Once the
+     * transaction is VALIDATED, the first admitted event may reserve the
+     * next owner turn; do not assume another Local request can overtake it. */
     wifi_owner_local_reply_t r = local_call(&f,4,1);
     expect_success(&r,4,28,1);
+    assert(r.body[20] == 1u); /* CONNECTING */
     r = local_call(&f,5,2); expect_failure(&r,OPERATION_RESULT_DOMAIN_SERVICE,4u);
+    assert(f.tx.state == WIFI_TX_CONNECTING && !f.disk.writes);
+    validate(&f,token);
+    /* Reserve the correct cancellation before the next owner turn so this
+     * case still proves cancel-first ordering in VALIDATED. */
     operation_context_t op = {0};
     assert(local_submit(&f,5,1,&op));
     assert(wifi_owner_handoff_step(&f.owner,NULL) == WIFI_OWNER_STEP_BLOCKED);
