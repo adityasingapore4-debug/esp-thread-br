@@ -1,0 +1,88 @@
+#ifndef GATEWAY_WIFI_OWNER_HANDOFF_H
+#define GATEWAY_WIFI_OWNER_HANDOFF_H
+
+#include "wifi_recovery.h"
+#include "auth_command_handler.h"
+#include "ble_connection_context.h"
+#include <stdatomic.h>
+
+/* Unregistered integration seam. One existing Gateway owner exclusively
+ * drives tx/recovery, step(), token() and job dispatch; producers only use
+ * submit_apply/post_event/post_cancel/close. No task, wire registration,
+ * radio or NVS activation here. Keep the object, tx and recovery alive
+ * until all producers and workers have been joined. Init once, before use.
+ * The trusted future BLE dispatcher must supply actual local BLE provenance;
+ * these internal APIs are not externally callable authorization endpoints. */
+typedef struct {
+    uint64_t epoch, ticket;
+    uint32_t prior_generation;
+    uint8_t id[16];
+} wifi_owner_token_t;
+
+typedef struct {
+    wifi_owner_token_t token;
+    wifi_event_t event;
+} wifi_owner_event_t;
+
+typedef struct {
+    wifi_tx_t *tx;
+    wifi_recovery_t *recovery;
+    atomic_uint control;
+    /* Producer writes only while reserved; owner reads after release.
+     * The pending request is zeroed before slot reuse. */
+    wifi_request_t pending;
+    ble_carrier_lifetime_t pending_binding;
+    uint16_t pending_request_id;
+    /* Immutable during ACTIVE, including event producer reservations. */
+    ble_carrier_lifetime_t binding;
+    wifi_owner_token_t token;
+    bool binding_valid;
+    wifi_owner_event_t event;
+    bool restart_requested, shutdown_complete;
+} wifi_owner_handoff_t;
+
+typedef enum {
+    WIFI_OWNER_STEP_IDLE,
+    WIFI_OWNER_STEP_APPLY,
+    WIFI_OWNER_STEP_EVENT,
+    WIFI_OWNER_STEP_LOSS,
+    WIFI_OWNER_STEP_PROMOTION,
+    WIFI_OWNER_STEP_RECOVERY,
+    WIFI_OWNER_STEP_SHUTDOWN,
+    WIFI_OWNER_STEP_BLOCKED,
+} wifi_owner_step_t;
+
+typedef struct {
+    uint16_t request_id;
+    wifi_start_result_t result;
+} wifi_owner_apply_result_t;
+
+bool wifi_owner_handoff_init(wifi_owner_handoff_t *, wifi_tx_t *, wifi_recovery_t *);
+/* True means immutable Apply is queued, NOT that the owner accepted it.
+ * Canonical authorization is attempted even if the slot is busy; only its
+ * guarded callback can reserve the slot. No raw payload retained. */
+bool wifi_owner_submit_apply(wifi_owner_handoff_t *, const control_frame_parsed_t *,
+                             const command_auth_carrier_t *, operation_context_t *);
+/* Owner-only immutable identity for radio/rollback work. Never derive a late
+ * callback identity from the presently active transaction. */
+bool wifi_owner_active_token(const wifi_owner_handoff_t *, wifi_owner_token_t *);
+/* One bounded ordered ordinary event slot: false means NOT admitted and
+ * requires caller retry/backpressure, never silent loss. Carrier loss is
+ * separately sticky, independent of slot capacity. No synthetic authority. */
+bool wifi_owner_post_event(wifi_owner_handoff_t *, const wifi_owner_token_t *,
+                           wifi_event_t);
+/* Caller ref and Local handle must be supplied by trusted live BLE ingress.
+ * Cancel is admitted only by the original exact binding fence, not the ID. */
+bool wifi_owner_post_cancel(wifi_owner_handoff_t *, ble_connection_ref_t,
+                            local_session_handle_t, const uint8_t id[16]);
+/* Owner-only, bounded step; call on a scheduled cadence even when no event
+ * is queued. Always consume an APPLY result (if returned); no ORE here.
+ * Existing worker job/completion APIs remain the only storage backend path.
+ * Owner must arrange radio work/rollback after observing FSM transitions. */
+wifi_owner_step_t wifi_owner_handoff_step(wifi_owner_handoff_t *, wifi_owner_apply_result_t *);
+/* Permanently close this instance. Step drains reservations then uses the
+ * existing controlled restart fence; successful SHUTDOWN requires verified
+ * reboot recovery. External producer/worker join and radio teardown remain
+ * the runtime's responsibility, not implied by this status. */
+void wifi_owner_handoff_close(wifi_owner_handoff_t *);
+#endif
