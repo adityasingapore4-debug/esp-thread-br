@@ -14,6 +14,9 @@ enum {
     EVENT_FILLING = 8u, EVENT_READY = 16u, EVENT_MASK = 24u,
     PROMOTED = 32u, CLOSED = 64u, LOSS_PENDING = 128u, LOSS_DONE = 256u,
     OWNER_ACTION = 512u
+#ifdef UN_ADR091_COMMAND_QUALIFICATION
+    , LOCAL_EVENT = 1024u
+#endif
 };
 
 static unsigned state(const wifi_owner_handoff_t *o)
@@ -336,6 +339,14 @@ static wifi_owner_step_t accept_apply(wifi_owner_handoff_t *o, wifi_owner_apply_
     if (!(state(o) & CLOSED) &&
         ble_connection_context_wifi_owner_apply_if_current(
             o->pending_binding, mark_start, o) == BLE_WIFI_OWNER_CURRENT) {
+#ifdef UN_ADR091_COMMAND_QUALIFICATION
+        /* Admin was already consumed at publication. A dispatched scan
+         * retains radio exclusion even during timeout/loss cancellation. */
+        if (o->scan.running) {
+            out->result = WIFI_START_BUSY;
+            goto discard;
+        }
+#endif
         out->result = wifi_recovery_start_result(o->recovery, o->tx, &o->pending, true);
         if (out->result == WIFI_START_ACCEPTED) {
             o->binding = o->pending_binding;
@@ -356,6 +367,278 @@ discard:
     release_slot(o, state(o) & SLOT_MASK);
     return WIFI_OWNER_STEP_APPLY;
 }
+
+#ifdef UN_ADR091_COMMAND_QUALIFICATION
+typedef struct {
+    wifi_owner_handoff_t *owner;
+    wifi_owner_local_request_t request;
+    bool busy;
+} local_publication_t;
+
+static bool publish_local(ble_carrier_lifetime_t binding, void *arg)
+{
+    local_publication_t *p = arg;
+    wifi_owner_handoff_t *o = p->owner;
+    unsigned s = state(o);
+    unsigned slot = s & SLOT_MASK;
+    if ((slot != VACANT && slot != ACTIVE) ||
+        (s & (EVENT_MASK | CLOSED | OWNER_ACTION | LOSS_PENDING)) ||
+        ((s & LOSS_DONE) && p->request.operation != 1u) ||
+        !exchange(o, s, s | EVENT_FILLING)) {
+        p->busy = true;
+        return false;
+    }
+    /* The reservation is ordered with promotion and loss under the same
+     * exact carrier guard. Only bounded secret-free metadata is copied. */
+    p->request.binding = binding;
+    o->local_request = p->request;
+    atomic_fetch_add_explicit(&o->control,
+        EVENT_READY - EVENT_FILLING + LOCAL_EVENT, memory_order_release);
+    return true;
+}
+
+bool wifi_owner_submit_local(wifi_owner_handoff_t *o, const control_frame_parsed_t *f,
+    operation_context_t *op, ble_carrier_lifetime_t binding, uint32_t ticket)
+{
+    if (!op) return false;
+    op->admission = OPERATION_ADMISSION_STATUS_MALFORMED;
+    if (!o || !f || !ticket || !binding_complete(&binding) || !f->payload ||
+        f->payload_len > 20u || f->version != CONTROL_FRAME_VERSION ||
+        f->command != CMD_GATEWAY_WIFI || f->flags != CONTROL_FLAG_ACK_REQUIRED ||
+        f->channel || f->value || f->hop || f->transfer_id ||
+        f->logical_payload_length || f->fragment_offset || f->has_automation_provenance ||
+        !f->request_id || !f->origin || !f->target ||
+        f->target == CONTROL_FRAME_TARGET_MULTICAST || f->target != node_identity_get())
+        return false;
+    wifi_request_t decoded = {0};
+    if (!wifi_request_decode(f->payload, f->payload_len, &decoded) || decoded.op == 3u)
+        return false;
+    local_publication_t p = {.owner = o, .request = {
+        .ticket = ticket, .origin = f->target, .target = f->origin,
+        .request_id = f->request_id, .operation = decoded.op}};
+    memcpy(p.request.id, decoded.id, sizeof(decoded.id));
+    wifi_zero(&decoded, sizeof(decoded));
+    bool ok = ble_connection_context_wifi_owner_apply_if_current(
+        binding, publish_local, &p) == BLE_WIFI_OWNER_CURRENT;
+    op->admission = ok ? OPERATION_ADMISSION_STATUS_ACCEPTED :
+        p.busy ? OPERATION_ADMISSION_STATUS_REJECTED_BUSY :
+                 OPERATION_ADMISSION_STATUS_AUTHORIZATION_FAILED;
+    return ok;
+}
+
+static bool scan_same_token(const wifi_owner_handoff_t *o, wifi_owner_scan_token_t t)
+{
+    return o->scan.running && o->scan.dispatched && t.serial &&
+        t.serial == o->scan.serial && t.epoch == o->recovery->epoch;
+}
+static void scan_forget_result(wifi_owner_scan_t *s)
+{
+    s->ready = s->failed = false;
+    s->length = 0;
+    memset(s->body, 0, sizeof(s->body));
+}
+static void scan_poll(wifi_owner_handoff_t *o)
+{
+    wifi_owner_scan_t *s = &o->scan;
+    if (!s->running && !s->ready && !s->failed) return;
+    uint64_t t = now(o);
+    bool closed = (state(o) & CLOSED) != 0u;
+    ble_wifi_owner_observation_t current =
+        ble_connection_context_wifi_owner_apply_if_current(s->binding, NULL, NULL);
+    bool lost = closed || current == BLE_WIFI_OWNER_LOST;
+    if (lost || ((s->ready || s->failed) &&
+                 (t < s->completed_ms || t - s->completed_ms >= 30000u)))
+        scan_forget_result(s);
+    if (s->running && (lost || t < s->started_ms || t - s->started_ms >= 10000u)) {
+        s->abort = true;
+        if (!s->dispatched) {
+            s->running = s->abort = false;
+            s->failed = !lost;
+            s->completed_ms = t;
+        }
+    }
+}
+bool wifi_owner_scan_job(wifi_owner_handoff_t *o, wifi_owner_scan_token_t *out)
+{
+    if (!o || !out) return false;
+    scan_poll(o);
+    wifi_owner_scan_t *s = &o->scan;
+    if (!s->running || s->dispatched || s->abort) return false;
+    s->dispatched = true;
+    *out = (wifi_owner_scan_token_t){o->recovery->epoch, s->serial};
+    return true;
+}
+bool wifi_owner_scan_abort_requested(wifi_owner_handoff_t *o, wifi_owner_scan_token_t t)
+{
+    if (!o || !scan_same_token(o,t)) return false;
+    scan_poll(o);
+    return o->scan.abort;
+}
+bool wifi_owner_scan_complete(wifi_owner_handoff_t *o, wifi_owner_scan_token_t token,
+    bool success, const wifi_scan_entry_t *entries, size_t count, bool truncated)
+{
+    if (!o || !scan_same_token(o,token)) return false;
+    scan_poll(o);
+    wifi_owner_scan_t *s = &o->scan;
+    uint64_t t = now(o);
+    /* Completion means backend quiescence, even on failure/abort. A stale
+     * token cannot release the current scan exclusion. */
+    bool usable = !s->abort && success && count <= 8u && (!count || entries) &&
+        t >= s->started_ms && t - s->started_ms < 10000u &&
+        !(state(o) & CLOSED);
+    scan_forget_result(s);
+    if (usable) {
+        wifi_response_t r = {.op = 2u, .phase = count ? 0u : 2u};
+        r.u.scan.count = (uint8_t)count;
+        r.u.scan.truncated = truncated ? 1u : 0u;
+        if (count) memcpy(r.u.scan.entries, entries, count * sizeof(*entries));
+        size_t length = 0;
+        if (wifi_response_encode(&r,s->body,sizeof(s->body),&length)) {
+            s->length = (uint16_t)length;
+            s->ready = true;
+        }
+    }
+    s->running = s->dispatched = s->abort = false;
+    s->failed = !s->ready;
+    s->completed_ms = t;
+    scan_poll(o); /* never retain results for a confirmed lost binding */
+    return true;
+}
+
+static void local_finish(wifi_owner_local_reply_t *out,
+    operation_admission_status_t admission, operation_service_status_t service)
+{
+    operation_context_t op;
+    operation_context_init(&op);
+    op.admission = admission;
+    op.service = service;
+    if (!operation_context_normalize_result(&op,
+            admission == OPERATION_ADMISSION_STATUS_ACCEPTED ?
+            OPERATION_RESULT_AUTHORITY_SERVICE : OPERATION_RESULT_AUTHORITY_ADMISSION,
+            &out->result)) {
+        (void)ble_connection_context_wifi_response_clear(out->ticket);
+        memset(out,0,sizeof(*out));
+    }
+}
+static bool local_encode(wifi_owner_local_reply_t *out, const wifi_response_t *r)
+{
+    size_t n = 0;
+    if (!wifi_response_encode(r,out->body,sizeof(out->body),&n)) return false;
+    out->body_length = (uint16_t)n;
+    return true;
+}
+static bool status_project(const wifi_owner_handoff_t *o, wifi_response_t *r)
+{
+    const wifi_tx_t *tx = o->tx;
+    if (!tx->previous_loaded || tx->boundary_unresolved ||
+        o->recovery->restarting || o->recovery->restart_required ||
+        o->recovery->state == WIFI_REC_OUTCOME_UNKNOWN ||
+        o->recovery->state == WIFI_REC_RECOVERY_REQUIRED ||
+        o->recovery->state == WIFI_REC_RESTART_REQUIRED) return false;
+    *r = (wifi_response_t){.op = 1u};
+    r->u.status.generation = tx->generation;
+    if (tx->generation) {
+        r->u.status.flags = 1u;
+        r->u.status.mode = tx->previous.mode;
+        r->u.status.ssid_len = tx->previous.ssid_len;
+        if (r->u.status.ssid_len > WIFI_SSID_MAX) return false;
+        memcpy(r->u.status.ssid,tx->previous.ssid,r->u.status.ssid_len);
+        r->u.status.state = 1u;
+    }
+    /* Same conservative projection as offline fixture: no radio proof. */
+    if (tx->state == WIFI_TX_ROLLBACK) r->u.status.state = 6u;
+    else if (!terminal(tx->state)) r->u.status.state = 2u;
+    else if (tx->state == WIFI_TX_FAILED) r->u.status.state = 5u;
+    return true;
+}
+static void execute_scan(wifi_owner_handoff_t *o, const wifi_owner_local_request_t *q,
+                         wifi_owner_local_reply_t *out)
+{
+    wifi_owner_scan_t *s = &o->scan;
+    scan_poll(o);
+    if (!terminal(o->tx->state) || o->recovery->restarting ||
+        o->recovery->restart_required || !wifi_recovery_status(o->recovery).quiescent ||
+        o->tx->boundary_unresolved || (s->running &&
+        (s->abort || !same_binding(s->binding,q->binding)))) {
+        local_finish(out,OPERATION_ADMISSION_STATUS_REJECTED_BUSY,0);
+        return;
+    }
+    if ((s->ready || s->failed) && !same_binding(s->binding,q->binding))
+        scan_forget_result(s);
+    if (s->ready) {
+        memcpy(out->body,s->body,s->length);
+        out->body_length = s->length;
+    } else if (s->failed) {
+        scan_forget_result(s);
+        local_finish(out,OPERATION_ADMISSION_STATUS_ACCEPTED,
+                     OPERATION_SERVICE_STATUS_INTERNAL_FAILURE);
+        return;
+    } else {
+        if (!s->running) {
+            if (s->serial == UINT64_MAX) {
+                local_finish(out,OPERATION_ADMISSION_STATUS_ACCEPTED,
+                             OPERATION_SERVICE_STATUS_CAPACITY_EXCEEDED);
+                return;
+            }
+            ++s->serial;
+            s->binding = q->binding;
+            s->started_ms = now(o);
+            s->running = true;
+            s->dispatched = s->abort = false;
+        }
+        wifi_response_t pending = {.op = 2u, .phase = 1u};
+        if (!local_encode(out,&pending)) {
+            local_finish(out,OPERATION_ADMISSION_STATUS_ACCEPTED,
+                         OPERATION_SERVICE_STATUS_INTERNAL_FAILURE);
+            return;
+        }
+    }
+    local_finish(out,OPERATION_ADMISSION_STATUS_ACCEPTED,OPERATION_SERVICE_STATUS_SUCCESS);
+}
+
+static wifi_owner_step_t deliver_local(wifi_owner_handoff_t *o, wifi_owner_local_reply_t *out)
+{
+    if (!out) return WIFI_OWNER_STEP_BLOCKED;
+    uint64_t t = now(o);
+    if (t < o->tx->last_ms) return WIFI_OWNER_STEP_BLOCKED;
+    wifi_owner_local_request_t q = o->local_request;
+    *out = (wifi_owner_local_reply_t){.ticket = q.ticket, .origin = q.origin,
+        .target = q.target, .request_id = q.request_id, .operation = q.operation};
+    /* Keep the event reservation until the owner has finished execution.
+     * A later event/Apply cannot bypass the cancellation or replace its
+     * transaction, even if a close/loss arrives during this step. */
+    bool same = o->binding_valid && same_binding(q.binding,o->binding) &&
+        !o->tx->carrier_lost && o->tx->state != WIFI_TX_IDLE &&
+        memcmp(q.id,o->tx->id,sizeof(q.id)) == 0;
+    wifi_response_t r;
+    if ((q.operation == 4u || q.operation == 5u) && !same) {
+        local_finish(out,OPERATION_ADMISSION_STATUS_ACCEPTED,OPERATION_SERVICE_STATUS_NOT_FOUND);
+    } else if (q.operation != 5u &&
+        ble_connection_context_wifi_owner_apply_if_current(q.binding,NULL,NULL) != BLE_WIFI_OWNER_CURRENT) {
+        local_finish(out,OPERATION_ADMISSION_STATUS_AUTHORIZATION_FAILED,0);
+    } else if (q.operation == 2u) {
+        execute_scan(o,&q,out);
+    } else {
+        bool ok = false;
+        if (q.operation == 1u) ok = status_project(o,&r);
+        else {
+            /* Cancellation was admitted at the guarded event reservation.
+             * Do not recheck freshness and reverse a winning cancel after
+             * a later loss. Same-binding/ID is checked on the sole owner. */
+            if (q.operation == 5u && !terminal(o->tx->state) &&
+                o->tx->state != WIFI_TX_ROLLBACK)
+                (void)wifi_tx_event(o->tx,WIFI_EVENT_CANCEL,t);
+            ok = wifi_tx_project(o->tx,q.operation,&r);
+        }
+        local_finish(out,OPERATION_ADMISSION_STATUS_ACCEPTED,
+            ok && local_encode(out,&r) ? OPERATION_SERVICE_STATUS_SUCCESS :
+                                          OPERATION_SERVICE_STATUS_INTERNAL_FAILURE);
+    }
+    memset(&o->local_request,0,sizeof(o->local_request));
+    atomic_fetch_and_explicit(&o->control,~(EVENT_READY | LOCAL_EVENT),memory_order_release);
+    return WIFI_OWNER_STEP_LOCAL;
+}
+#endif
 
 static wifi_owner_step_t deliver_event(wifi_owner_handoff_t *o)
 {
@@ -395,6 +678,10 @@ void wifi_owner_handoff_close(wifi_owner_handoff_t *o)
 static wifi_owner_step_t shutdown_step(wifi_owner_handoff_t *o)
 {
     if (o->shutdown_complete) return WIFI_OWNER_STEP_SHUTDOWN;
+#ifdef UN_ADR091_COMMAND_QUALIFICATION
+    scan_poll(o);
+    if (o->scan.running) return WIFI_OWNER_STEP_BLOCKED;
+#endif
     if (!o->restart_requested) {
         wifi_recovery_request_restart(o->recovery);
         o->restart_requested = true;
@@ -415,9 +702,16 @@ static wifi_owner_step_t shutdown_step(wifi_owner_handoff_t *o)
     return WIFI_OWNER_STEP_SHUTDOWN;
 }
 
-wifi_owner_step_t wifi_owner_handoff_step(wifi_owner_handoff_t *o, wifi_owner_apply_result_t *out)
+static wifi_owner_step_t owner_step(wifi_owner_handoff_t *o, wifi_owner_apply_result_t *out
+#ifdef UN_ADR091_COMMAND_QUALIFICATION
+    , wifi_owner_local_reply_t *local
+#endif
+    )
 {
     if (!o) return WIFI_OWNER_STEP_BLOCKED;
+#ifdef UN_ADR091_COMMAND_QUALIFICATION
+    scan_poll(o);
+#endif
     unsigned s = state(o);
     if ((s & SLOT_MASK) == FILLING || (s & SLOT_MASK) == STARTING ||
         (s & SLOT_MASK) == CLEARING) return WIFI_OWNER_STEP_BLOCKED;
@@ -434,7 +728,12 @@ wifi_owner_step_t wifi_owner_handoff_step(wifi_owner_handoff_t *o, wifi_owner_ap
         (s & SLOT_MASK) == CLEARING) return WIFI_OWNER_STEP_BLOCKED;
     if ((s & SLOT_MASK) == READY) return accept_apply(o, out);
     if (s & EVENT_FILLING) return WIFI_OWNER_STEP_BLOCKED;
-    if (s & EVENT_READY) return deliver_event(o);
+    if (s & EVENT_READY) {
+#ifdef UN_ADR091_COMMAND_QUALIFICATION
+        if (s & LOCAL_EVENT) return deliver_local(o,local);
+#endif
+        return deliver_event(o);
+    }
     if (s & LOSS_PENDING) return deliver_loss(o);
     if (s & CLOSED) return shutdown_step(o);
     if ((s & SLOT_MASK) != ACTIVE) return WIFI_OWNER_STEP_IDLE;
@@ -467,3 +766,20 @@ wifi_owner_step_t wifi_owner_handoff_step(wifi_owner_handoff_t *o, wifi_owner_ap
     atomic_fetch_and_explicit(&o->control, ~OWNER_ACTION, memory_order_release);
     return delivered ? WIFI_OWNER_STEP_RECOVERY : WIFI_OWNER_STEP_IDLE;
 }
+
+
+wifi_owner_step_t wifi_owner_handoff_step(wifi_owner_handoff_t *o, wifi_owner_apply_result_t *out)
+{
+    return owner_step(o,out
+#ifdef UN_ADR091_COMMAND_QUALIFICATION
+        , NULL
+#endif
+    );
+}
+#ifdef UN_ADR091_COMMAND_QUALIFICATION
+wifi_owner_step_t wifi_owner_handoff_step_with_local(wifi_owner_handoff_t *o,
+    wifi_owner_apply_result_t *out, wifi_owner_local_reply_t *local)
+{
+    return owner_step(o,out,local);
+}
+#endif

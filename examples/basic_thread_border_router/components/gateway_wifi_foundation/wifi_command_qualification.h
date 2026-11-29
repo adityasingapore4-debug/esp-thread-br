@@ -8,13 +8,7 @@
 /* Copied, secret-free, single logical response. The reply ticket is never
  * serialized. Caller owns its lifetime; transfer only once to a serialized
  * terminal BLE executor or discard it. No producer or owner retains it. */
-typedef struct {
-    uint32_t ticket;
-    uint16_t origin, target, request_id;
-    operation_result_t result;
-    uint16_t body_length;
-    uint8_t body[28];
-} wifi_qualification_reply_t;
+typedef wifi_owner_local_reply_t wifi_qualification_reply_t;
 
 typedef enum {
     WIFI_QUALIFICATION_REJECTED,
@@ -22,15 +16,17 @@ typedef enum {
     WIFI_QUALIFICATION_REPLY_READY,
 } wifi_qualification_submit_t;
 
-/* Explicit test composition; not installed in GATT/command dispatch. Only
- * Apply is wired in this slice. Caller uses fixed synthetic credentials. */
+/* Explicit test composition for all five operations, not installed in GATT
+ * or command dispatch. Caller uses fixed synthetic credentials.
+ * Historical function name retained for accepted Apply fixture compatibility. */
 wifi_qualification_submit_t wifi_qualification_apply(wifi_owner_handoff_t *,
     uint16_t conn_handle, uint8_t *frame, uint16_t frame_len,
     wifi_qualification_reply_t *immediate);
 
 /* Owner only; returns a copied reply immediately after actual owner
  * acceptance/rejection, before another owner step can change projection.
- * Non-Apply steps leave reply empty. No response send on Gateway owner. */
+ * Local operation steps also return a copied reply. Other steps leave reply
+ * empty. No response send on Gateway owner. */
 wifi_owner_step_t wifi_qualification_step(wifi_owner_handoff_t *,
     wifi_qualification_reply_t *reply);
 

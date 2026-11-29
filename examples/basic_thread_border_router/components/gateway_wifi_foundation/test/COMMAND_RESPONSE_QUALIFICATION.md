@@ -48,3 +48,32 @@ Initial acceptance withheld solely for fixture substitution boundary. Final focu
 S3 qualification BLE-context object vs default: text +1163 bytes, BSS +308 bytes; qualification composition object text 849 bytes. Object-level measurements, not complete image or runtime stack budget. Existing owner/initialization/callback/backpressure assumptions remain mandatory. Host terminal adapter establishes exact ticket/fragment behavior only. Target terminal executor must serialize exact claim and actual GATT notify with GAP/lifecycle; physical notify order, actual subscription/MTU behavior, owner scheduling and full link remain unqualified.
 
 **Next: integrate READ_STATUS, SCAN_NETWORKS, READ_TRANSACTION_STATUS and CANCEL_TRANSACTION together wherever dependencies permit, using existing codec, Local authority, exact response reservations, owner serialization and canonical ORE; no duplicate state machine or response protocol.** Asynchronous scan, radio backend, actual BLE command/terminal execution, full image and stack measurements, physical persistence/protected storage, coexistence, Companion and connected hardware qualification remain open. Frozen ADRs unchanged. Production registration OFF; no real credential ingress. Older checkpoint claims of missing Apply composition are historical; M4W.3B overall remains in progress.
+
+
+## Remaining four operations — unregistered candidate
+
+The historical Apply entry now dispatches all five operations using the exact
+existing grammar and reply ticket. Non-Apply Local requests reserve the same
+ordinary event slot, even while the transaction is idle; no Admin proof is
+consumed. The guarded reservation is their admission ordering point. The sole
+owner processes the event before later promotion and returns one copied ORE
+reply. Transaction status and cancel match the exact original binding and ID;
+wrong/missing transactions share NOT_FOUND. Cancel after promotion uses the
+existing irreversible FSM semantics, and terminal status is projected without
+a write. Cancel-first remains ordered even if a later loss invalidates delivery.
+READ_STATUS uses verified prior config, not candidate credentials, and refuses
+unknown storage outcome. The offline projection claims no actual association.
+
+Scan uses an owner-only job token (recovery epoch and saturating scan serial),
+10 s timeout, 30 s cache TTL, bounded 8 entries and exact Local binding. The
+first request returns PENDING; the owner retrieves a job and dispatches outside
+BLE. Worker completion must be returned to the owner only after actual radio
+quiescence. Timeout or loss requests abort; dispatched scan exclusion remains
+until matching completion, including on close. Undispatched scans can retire
+immediately. Failed scan is reported once for the same binding. A different
+binding cannot read the old cache. Apply during scan still consumes the valid
+Admin grant but owner returns BUSY. No physical radio driver or scheduler is
+installed; bounded abort completion remains a connected-runtime requirement.
+Maximum reply body is now 296 bytes, encoded by existing codec; exact delivery
+and fragment cleanup unchanged. Callers must use the extended owner step for
+Local replies. No production guards changed; no source tests run by editor.

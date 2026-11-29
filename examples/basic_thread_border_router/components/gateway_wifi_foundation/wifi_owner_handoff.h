@@ -24,6 +24,33 @@ typedef struct {
     wifi_event_t event;
 } wifi_owner_event_t;
 
+#ifdef UN_ADR091_COMMAND_QUALIFICATION
+#define WIFI_QUALIFICATION_BODY_MAX 296u
+typedef struct {
+    uint32_t ticket;
+    uint16_t origin, target, request_id;
+    operation_result_t result;
+    uint16_t body_length;
+    uint8_t operation, body[WIFI_QUALIFICATION_BODY_MAX];
+} wifi_owner_local_reply_t;
+typedef struct {
+    ble_carrier_lifetime_t binding;
+    uint32_t ticket;
+    uint16_t origin, target, request_id;
+    uint8_t operation, id[16];
+} wifi_owner_local_request_t;
+typedef struct { uint64_t epoch, serial; } wifi_owner_scan_token_t;
+/* Owner-only state. An abort retains exclusion until the dispatched radio
+ * job is definitively quiescent. No backend call inside carrier gates. */
+typedef struct {
+    ble_carrier_lifetime_t binding;
+    uint64_t serial, started_ms, completed_ms;
+    bool running, dispatched, abort, ready, failed;
+    uint16_t length;
+    uint8_t body[WIFI_QUALIFICATION_BODY_MAX];
+} wifi_owner_scan_t;
+#endif
+
 typedef struct {
     wifi_tx_t *tx;
     wifi_recovery_t *recovery;
@@ -35,6 +62,8 @@ typedef struct {
     uint16_t pending_request_id, pending_origin, pending_target;
 #ifdef UN_ADR091_COMMAND_QUALIFICATION
     uint32_t pending_reply_ticket;
+    wifi_owner_local_request_t local_request;
+    wifi_owner_scan_t scan;
 #endif
     /* Immutable during ACTIVE, including event producer reservations. */
     ble_carrier_lifetime_t binding;
@@ -53,6 +82,9 @@ typedef enum {
     WIFI_OWNER_STEP_RECOVERY,
     WIFI_OWNER_STEP_SHUTDOWN,
     WIFI_OWNER_STEP_BLOCKED,
+#ifdef UN_ADR091_COMMAND_QUALIFICATION
+    WIFI_OWNER_STEP_LOCAL,
+#endif
 } wifi_owner_step_t;
 
 typedef struct {
@@ -76,6 +108,19 @@ bool wifi_owner_submit_apply(wifi_owner_handoff_t *, const control_frame_parsed_
 bool wifi_owner_submit_apply_with_reply(wifi_owner_handoff_t *,
     const control_frame_parsed_t *, const command_auth_carrier_t *,
     operation_context_t *, ble_carrier_lifetime_t, uint32_t reply_ticket);
+/* Current Local only; copies secret-free metadata under the exact guard.
+ * The same ordered event slot is used for all four non-Apply operations. */
+bool wifi_owner_submit_local(wifi_owner_handoff_t *, const control_frame_parsed_t *,
+    operation_context_t *, ble_carrier_lifetime_t, uint32_t reply_ticket);
+wifi_owner_step_t wifi_owner_handoff_step_with_local(wifi_owner_handoff_t *,
+    wifi_owner_apply_result_t *, wifi_owner_local_reply_t *);
+/* Owner-only dispatch. A returned job must eventually complete, even if
+ * dispatch fails. When abort is requested, report completion only after
+ * the radio worker is quiescent; late/duplicate tokens cannot mutate cache. */
+bool wifi_owner_scan_job(wifi_owner_handoff_t *, wifi_owner_scan_token_t *);
+bool wifi_owner_scan_abort_requested(wifi_owner_handoff_t *, wifi_owner_scan_token_t);
+bool wifi_owner_scan_complete(wifi_owner_handoff_t *, wifi_owner_scan_token_t,
+    bool success, const wifi_scan_entry_t *, size_t count, bool truncated);
 #endif
 /* Owner-only immutable identity for radio/rollback work. Never derive a late
  * callback identity from the presently active transaction. */

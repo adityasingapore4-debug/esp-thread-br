@@ -19,14 +19,11 @@ static bool submit(const control_frame_parsed_t *frame,
     uint32_t ticket, operation_context_t *op, void *argument)
 {
     submit_context_t *s = argument;
-    /* Do not silently map other operations to Apply. They remain disabled
-     * in this qualification slice. No command owner mutation for them. */
-    if (frame->payload_len >= 2u && frame->payload[0] == 1u &&
-        frame->payload[1] >= 1u && frame->payload[1] <= 5u &&
-        frame->payload[1] != 3u) {
-        op->admission = OPERATION_ADMISSION_STATUS_UNSUPPORTED;
-    } else if (wifi_owner_submit_apply_with_reply(s->owner, frame, carrier,
-                                                 op, binding, ticket)) {
+    /* Route strictly by operation; each existing codec enforces exact grammar.
+     * Local operations never call the canonical Admin consumer. */
+    bool apply = frame->payload_len >= 2u && frame->payload[1] == 3u;
+    if (apply ? wifi_owner_submit_apply_with_reply(s->owner,frame,carrier,op,binding,ticket)
+              : wifi_owner_submit_local(s->owner,frame,op,binding,ticket)) {
         s->outcome = WIFI_QUALIFICATION_QUEUED;
         return true;
     }
@@ -63,7 +60,7 @@ static void start_result(wifi_owner_handoff_t *owner, const wifi_owner_apply_res
 {
     *reply = (wifi_qualification_reply_t){
         .ticket = a->reply_ticket, .origin = a->target, .target = a->origin,
-        .request_id = a->request_id,
+        .request_id = a->request_id, .operation = 3u,
     };
     if (!reply->ticket) return;
     operation_context_t op;
@@ -75,7 +72,7 @@ static void start_result(wifi_owner_handoff_t *owner, const wifi_owner_apply_res
         size_t length = 0;
         if (wifi_tx_project(owner->tx, 3u, &response) && response.phase == 1u &&
             wifi_response_encode(&response, reply->body, sizeof(reply->body), &length) &&
-            length == sizeof(reply->body)) {
+            length == 28u) {
             op.service = OPERATION_SERVICE_STATUS_SUCCESS;
             reply->body_length = (uint16_t)length;
         } else op.service = OPERATION_SERVICE_STATUS_INTERNAL_FAILURE;
@@ -110,7 +107,7 @@ wifi_owner_step_t wifi_qualification_step(wifi_owner_handoff_t *owner,
     if (!owner || !reply) return WIFI_OWNER_STEP_BLOCKED;
     memset(reply, 0, sizeof(*reply));
     wifi_owner_apply_result_t apply;
-    wifi_owner_step_t step = wifi_owner_handoff_step(owner, &apply);
+    wifi_owner_step_t step = wifi_owner_handoff_step_with_local(owner, &apply, reply);
     if (step == WIFI_OWNER_STEP_APPLY) start_result(owner, &apply, reply);
     return step;
 }
@@ -128,14 +125,21 @@ bool wifi_qualification_reply_submit(wifi_qualification_reply_t *reply)
     /* Terminal success is the request outcome; the body can be PENDING.
      * A terminal failure has no body. No new ORE codes or manual framing. */
     bool sent = false;
-    uint8_t frame[CONTROL_FRAME_HEADER_SIZE + OPERATION_RESULT_ENVELOPE_SIZE + 28u];
+    uint8_t frame[CONTROL_FRAME_HEADER_SIZE + OPERATION_RESULT_ENVELOPE_SIZE + WIFI_QUALIFICATION_BODY_MAX];
     response_profile_t profile;
     control_frame_payload_writer_t *writer;
     uint16_t offset = 0u;
     response_route_t route = {.kind = RESPONSE_ROUTE_BLE,
                               .ble_affinity_ticket = reply->ticket};
+    bool body_valid = reply->body_length >= 4u &&
+        reply->body_length <= sizeof(reply->body) &&
+        reply->body[0] == 1u && reply->body[1] == reply->operation &&
+        ((reply->operation == 1u && reply->body_length >= 12u &&
+          reply->body_length <= 44u && reply->body_length == 12u + reply->body[11]) ||
+         (reply->operation == 2u && reply->body_length >= 8u) ||
+         (reply->operation >= 3u && reply->operation <= 5u && reply->body_length == 28u));
     bool valid = reply->result.result_class == OPERATION_RESULT_CLASS_TERMINAL_SUCCESS
-        ? reply->body_length == sizeof(reply->body)
+        ? body_valid
         : reply->result.result_class == OPERATION_RESULT_CLASS_TERMINAL_FAILURE &&
           reply->body_length == 0u;
     if (valid && response_profile_begin(&profile, frame, sizeof(frame),
