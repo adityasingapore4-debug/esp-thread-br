@@ -135,7 +135,14 @@ bool wifi_owner_post_event(wifi_owner_handoff_t *, const wifi_owner_token_t *,
 bool wifi_owner_post_cancel(wifi_owner_handoff_t *, ble_connection_ref_t,
                             local_session_handle_t, const uint8_t id[16]);
 /* Owner-only, bounded step; call on a scheduled cadence even when no event
- * is queued. Always consume an APPLY result (if returned); no ORE here.
+ * is queued. On entry in ACTIVE VALIDATED/COMMITTING/terminal state the
+ * owner fences new reservations, drains at most one earlier reservation,
+ * then attempts promotion/recovery/retirement. Loss/close retain priority.
+ * This is a step bound conditional on reservation completion, usable clock,
+ * current carrier/P2 for promotion, output capacity and owner scheduling;
+ * not a wall-clock or backend-completion guarantee. Failed promotion
+ * attempts reopen admission. Producers must retry rejected radio events.
+ * Always consume an APPLY result (if returned); no ORE here.
  * Existing worker job/completion APIs remain the only storage backend path.
  * Owner must arrange radio work/rollback after observing FSM transitions. */
 wifi_owner_step_t wifi_owner_handoff_step(wifi_owner_handoff_t *, wifi_owner_apply_result_t *);

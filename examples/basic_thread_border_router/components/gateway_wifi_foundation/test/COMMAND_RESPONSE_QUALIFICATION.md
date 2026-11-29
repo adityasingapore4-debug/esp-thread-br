@@ -96,3 +96,36 @@ S3 owner object text 3082 bytes default / 6410 qualification, command compositio
 **Mandatory connected-runtime liveness gate:** independent test admitted 16 consecutive status events, deferring promotion until a reservation gap. This proves ordering of earlier admitted requests, not a fairness bound under continuous producers. Source owner_step drains EVENT_READY before promotion and recovery polling. Review and qualify bounded promotion AND storage-completion/recovery progress under continuous ordinary/Local producers, assuming scheduled owner and completion of existing reservations, available carrier/P2 and backend progress. Use bounded admission/backpressure rather than bypassing previously admitted events; preserve cancellation/loss-first, promotion-first and sticky loss semantics. Establish deterministic worst-case progress in steps and actual runtime scheduling evidence. No fairness implementation or acceptance claimed in this checkpoint. Host qualification accepted with this explicit open gate.
 
 **Next gate: connected-runtime composition**, reuse all five accepted inert operations, existing owner, exact tickets, canonical response pipeline and existing synthetic runtime evidence. First establish scheduling/admission fairness and physical BLE terminal execution serialization with GAP, then owner/radio/scan worker integration and real backend qualification under explicit development-only scope. Full link, image/stack budgets, physical notification ordering, real radio/abort quiescence, protected/physical persistence, coexistence, Companion integration and HIL remain open. Both production guards retained; no real credential ingress, production registration OFF. Frozen ADRs unchanged. M4W.3B inert host command composition accepted; connected runtime not accepted. Older checkpoints superseded only within this scope.
+
+
+## M4W.3C-1 owner turn candidate (not independently qualified)
+
+The five-operation host acceptance found that a continuous stream of Local
+reservations could keep the owner from promotion/recovery. The same atomic
+control word now has an owner-only OWNER_TURN bit. On scheduled entry with
+ACTIVE VALIDATED, COMMITTING or terminal state, the owner sets the bit before
+inspecting event availability. New ordinary and Local reservations see
+backpressure; a preexisting EVENT_FILLING/READY reservation can finish and
+must be drained. With an already published event and usable outputs/clock,
+at most one event step precedes a promotion attempt, recovery poll or terminal
+retirement. If no earlier event exists the owner can act on that same step.
+An unfinished reservation adds its actual completion wait; this is not a
+wall-time guarantee. Existing loss and close remain higher priority.
+
+OWNER_TURN is not authorization or the irreversible gate. The promotion CAS
+still runs under the original exact Local/BLE/P2 fence, and only succeeds with
+no earlier reservation, loss or close. A failed promotion attempt releases
+the turn, including P2 unavailability, so cancellation can subsequently be
+admitted. Rollback transitions release the turn for needed radio completion.
+A successful promotion or recovery poll releases the turn as well; the next
+scheduled step can fence again. Terminal slot retirement clears it. Existing
+producer retry and worker progress assumptions remain mandatory. No guarantee
+is made that competing radio producers win admission during radio validation;
+connected runtime must reliably retain and service those events and timers.
+
+Boundary fixture additions exercise sustained radio/Local attempts, recovery
+completion, terminal retirement and P2 failure followed by cancel. Run both
+normal and QUALIFICATION=1 modes with the existing script. Independent real
+carrier contention, unfinished reservation, close/loss and unknown recovery
+validation is required. No hardware/production registration change. Source
+not compiled or tested by editor.

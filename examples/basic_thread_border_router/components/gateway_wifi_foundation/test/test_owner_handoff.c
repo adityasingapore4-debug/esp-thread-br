@@ -211,6 +211,46 @@ static void test_ordering(void)
     assert(!wifi_tx_project(&f.tx,4,&response));
 }
 
+/* Even continuous successful reservation attempts cannot consume every
+ * gap before the owner attempts the gated promotion or recovery poll. */
+static void test_owner_turn_radio(void)
+{
+    fixture_t f; init(&f);
+    wifi_owner_token_t token = start(&f,1); validate(&f,token);
+    assert(wifi_owner_post_event(&f.owner,&token,WIFI_EVENT_ASSOCIATED));
+    assert(wifi_owner_handoff_step(&f.owner,NULL) == WIFI_OWNER_STEP_EVENT);
+    assert(f.tx.state == WIFI_TX_VALIDATED);
+    for (unsigned i=0;i<100u;++i) {
+        assert(!wifi_owner_post_event(&f.owner,&token,WIFI_EVENT_ASSOCIATED));
+        assert(!wifi_owner_post_cancel(&f.owner,current.ref,current.local_session,token.id));
+    }
+    assert(wifi_owner_handoff_step(&f.owner,NULL) == WIFI_OWNER_STEP_PROMOTION);
+    assert(f.tx.state == WIFI_TX_COMMITTING);
+    work(&f);
+    assert(wifi_owner_post_event(&f.owner,&token,WIFI_EVENT_ASSOCIATED));
+    assert(wifi_owner_handoff_step(&f.owner,NULL) == WIFI_OWNER_STEP_EVENT);
+    for (unsigned i=0;i<100u;++i)
+        assert(!wifi_owner_post_event(&f.owner,&token,WIFI_EVENT_ASSOCIATED));
+    assert(wifi_owner_handoff_step(&f.owner,NULL) == WIFI_OWNER_STEP_RECOVERY);
+    assert(f.tx.state == WIFI_TX_COMMITTED && f.disk.writes == 1u);
+}
+static void test_owner_turn_unavailable(void)
+{
+    fixture_t f; init(&f);
+    wifi_owner_token_t token = start(&f,1); validate(&f,token);
+    assert(wifi_owner_post_event(&f.owner,&token,WIFI_EVENT_ASSOCIATED));
+    assert(wifi_owner_handoff_step(&f.owner,NULL) == WIFI_OWNER_STEP_EVENT);
+    unavailable = true;
+    assert(wifi_owner_handoff_step(&f.owner,NULL) == WIFI_OWNER_STEP_BLOCKED);
+    assert(f.tx.state == WIFI_TX_VALIDATED && !f.disk.writes);
+    unavailable = false;
+    assert(wifi_owner_post_cancel(&f.owner,current.ref,current.local_session,token.id));
+    assert(wifi_owner_handoff_step(&f.owner,NULL) == WIFI_OWNER_STEP_EVENT);
+    assert(f.tx.state == WIFI_TX_ROLLBACK && f.tx.reason == 4u);
+    /* Turn retired with rollback; the completion cannot be excluded. */
+    event(&f,token,WIFI_EVENT_ROLLBACK_SUCCESS);
+    assert(f.tx.state == WIFI_TX_CANCELLED && !f.disk.writes);
+}
 static void test_close(void)
 {
     fixture_t f; init(&f);
@@ -337,6 +377,30 @@ static void test_local_scan(void)
     work(&f);
     assert(wifi_owner_handoff_step(&f.owner,NULL) == WIFI_OWNER_STEP_SHUTDOWN);
 }
+static void test_owner_turn_local(void)
+{
+    fixture_t f; init(&f);
+    wifi_owner_token_t token = start(&f,1); validate(&f,token);
+    operation_context_t op = {0};
+    wifi_owner_local_reply_t r = local_call(&f,1,0);
+    expect_success(&r,1,12,0);
+    for (unsigned i=0;i<100u;++i) {
+        assert(!local_submit(&f,1,0,&op));
+        assert(op.admission == OPERATION_ADMISSION_STATUS_REJECTED_BUSY);
+        assert(!local_submit(&f,5,1,&op));
+    }
+    assert(wifi_owner_handoff_step(&f.owner,NULL) == WIFI_OWNER_STEP_PROMOTION);
+    work(&f);
+    r = local_call(&f,4,1); expect_success(&r,4,28,1);
+    for (unsigned i=0;i<100u;++i) assert(!local_submit(&f,4,1,&op));
+    assert(wifi_owner_handoff_step(&f.owner,NULL) == WIFI_OWNER_STEP_RECOVERY);
+    assert(f.tx.state == WIFI_TX_COMMITTED && f.disk.writes == 1u);
+    r = local_call(&f,4,1); expect_success(&r,4,28,0);
+    assert(!local_submit(&f,1,0,&op));
+    assert(wifi_owner_handoff_step(&f.owner,NULL) == WIFI_OWNER_STEP_IDLE);
+    r = local_call(&f,1,0); expect_success(&r,1,16,0);
+    assert(f.disk.writes == 1u);
+}
 static void test_local_cancel(void)
 {
     fixture_t f; init(&f);
@@ -379,9 +443,12 @@ int main(void)
 #ifdef UN_ADR091_COMMAND_QUALIFICATION
     test_local_scan();
     test_local_cancel();
+    test_owner_turn_local();
 #endif
     test_saturated_loss();
     test_ordering();
+    test_owner_turn_radio();
+    test_owner_turn_unavailable();
     test_close();
     puts("Gateway owner handoff boundary tests passed (firmware APIs stubbed)");
     return 0;

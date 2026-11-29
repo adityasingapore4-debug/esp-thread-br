@@ -13,7 +13,9 @@ enum {
     STARTING = 4u, CLEARING = 5u,
     EVENT_FILLING = 8u, EVENT_READY = 16u, EVENT_MASK = 24u,
     PROMOTED = 32u, CLOSED = 64u, LOSS_PENDING = 128u, LOSS_DONE = 256u,
-    OWNER_ACTION = 512u
+    OWNER_ACTION = 512u,
+    /* Owner-only admission fence, not the irreversible promotion marker. */
+    OWNER_TURN = 2048u
 #ifdef UN_ADR091_COMMAND_QUALIFICATION
     , LOCAL_EVENT = 1024u
 #endif
@@ -219,7 +221,7 @@ static bool reserve_event(wifi_owner_handoff_t *o, bool rollback)
 {
     unsigned s = state(o);
     if ((s & SLOT_MASK) != ACTIVE ||
-        (s & (EVENT_MASK | CLOSED | OWNER_ACTION | LOSS_PENDING)) ||
+        (s & (EVENT_MASK | CLOSED | OWNER_ACTION | LOSS_PENDING | OWNER_TURN)) ||
         ((s & LOSS_DONE) && !rollback)) return false;
     return exchange(o, s, s | EVENT_FILLING);
 }
@@ -287,10 +289,11 @@ static bool mark_start(ble_carrier_lifetime_t binding, void *argument)
 static bool mark_promotion(ble_carrier_lifetime_t binding, void *argument)
 {
     (void)binding;
-    /* CAS excludes every earlier event reservation, close and latched loss.
-     * This is the owner promotion-admission linearization point; storage
-     * staging happens immediately afterward on the same serialized owner. */
-    return exchange(argument, ACTIVE, ACTIVE | PROMOTED);
+    /* OWNER_TURN blocks new reservations but does not grant promotion.
+     * The exact carrier guard and this CAS remain the irreversible point.
+     * Earlier admitted events, close and loss must still win. */
+    return exchange(argument, ACTIVE | OWNER_TURN,
+                    ACTIVE | OWNER_TURN | PROMOTED);
 }
 
 static void latch_loss(wifi_owner_handoff_t *o)
@@ -382,7 +385,7 @@ static bool publish_local(ble_carrier_lifetime_t binding, void *arg)
     unsigned s = state(o);
     unsigned slot = s & SLOT_MASK;
     if ((slot != VACANT && slot != ACTIVE) ||
-        (s & (EVENT_MASK | CLOSED | OWNER_ACTION | LOSS_PENDING)) ||
+        (s & (EVENT_MASK | CLOSED | OWNER_ACTION | LOSS_PENDING | OWNER_TURN)) ||
         ((s & LOSS_DONE) && p->request.operation != 1u) ||
         !exchange(o, s, s | EVENT_FILLING)) {
         p->busy = true;
@@ -705,6 +708,29 @@ static wifi_owner_step_t shutdown_step(wifi_owner_handoff_t *o)
     return WIFI_OWNER_STEP_SHUTDOWN;
 }
 
+/* One existing reservation may precede the owner's turn. Fence new
+ * reservations before inspecting the slot, so a stream of producers cannot
+ * fill every gap between owner steps. Only the owner sets/clears this bit.
+ * A producer that already owns EVENT_FILLING can still finish or reject;
+ * publish_cancel intentionally does not reject OWNER_TURN. */
+static bool needs_owner_turn(const wifi_owner_handoff_t *o)
+{
+    return o->tx->state == WIFI_TX_VALIDATED ||
+           o->tx->state == WIFI_TX_COMMITTING || terminal(o->tx->state);
+}
+static void release_owner_turn(wifi_owner_handoff_t *o)
+{
+    atomic_fetch_and_explicit(&o->control, ~OWNER_TURN, memory_order_release);
+}
+static wifi_owner_step_t after_event(wifi_owner_handoff_t *o, wifi_owner_step_t result)
+{
+    /* If the earlier event changed the disposition to rollback or another
+     * radio-driven state, reopen admission for its necessary completion.
+     * Otherwise retain the turn across calls until the owner gets service. */
+    if (!needs_owner_turn(o)) release_owner_turn(o);
+    return result;
+}
+
 static wifi_owner_step_t owner_step(wifi_owner_handoff_t *o, wifi_owner_apply_result_t *out
 #ifdef UN_ADR091_COMMAND_QUALIFICATION
     , wifi_owner_local_reply_t *local
@@ -721,6 +747,9 @@ static wifi_owner_step_t owner_step(wifi_owner_handoff_t *o, wifi_owner_apply_re
     if ((s & SLOT_MASK) == READY) return accept_apply(o, out);
     if (o->shutdown_complete) return WIFI_OWNER_STEP_SHUTDOWN;
 
+    if ((s & SLOT_MASK) == ACTIVE && needs_owner_turn(o))
+        atomic_fetch_or_explicit(&o->control, OWNER_TURN, memory_order_acq_rel);
+
     /* Loss is observed independently of ordinary event capacity. Never
      * drop an earlier reservation, but stop later events once loss latches. */
     if (!(s & LOSS_DONE)) (void)observe(o);
@@ -733,11 +762,17 @@ static wifi_owner_step_t owner_step(wifi_owner_handoff_t *o, wifi_owner_apply_re
     if (s & EVENT_FILLING) return WIFI_OWNER_STEP_BLOCKED;
     if (s & EVENT_READY) {
 #ifdef UN_ADR091_COMMAND_QUALIFICATION
-        if (s & LOCAL_EVENT) return deliver_local(o,local);
+        if (s & LOCAL_EVENT) return after_event(o,deliver_local(o,local));
 #endif
-        return deliver_event(o);
+        return after_event(o,deliver_event(o));
     }
-    if (s & LOSS_PENDING) return deliver_loss(o);
+    if (s & LOSS_PENDING) {
+        wifi_owner_step_t result = deliver_loss(o);
+        /* Sticky loss is already independent of admission capacity. Once
+         * processed, let rollback completion reserve if required. */
+        if (result == WIFI_OWNER_STEP_LOSS) release_owner_turn(o);
+        return result;
+    }
     if (s & CLOSED) return shutdown_step(o);
     if ((s & SLOT_MASK) != ACTIVE) return WIFI_OWNER_STEP_IDLE;
 
@@ -748,14 +783,23 @@ static wifi_owner_step_t owner_step(wifi_owner_handoff_t *o, wifi_owner_apply_re
     }
     if (o->tx->state == WIFI_TX_VALIDATED && !(s & PROMOTED)) {
         uint64_t t = now(o);
-        if (t < o->tx->last_ms) return WIFI_OWNER_STEP_BLOCKED;
+        if (t < o->tx->last_ms) {
+            release_owner_turn(o);
+            return WIFI_OWNER_STEP_BLOCKED;
+        }
         ble_wifi_owner_observation_t result = ble_connection_context_wifi_owner_apply_if_current(
             o->binding, mark_promotion, o);
         if (result == BLE_WIFI_OWNER_LOST) latch_loss(o);
-        if (result != BLE_WIFI_OWNER_CURRENT) return WIFI_OWNER_STEP_BLOCKED;
+        if (result != BLE_WIFI_OWNER_CURRENT) {
+            /* A failed attempt is not admission. In particular P2
+             * unavailability must not indefinitely exclude cancellation. */
+            release_owner_turn(o);
+            return WIFI_OWNER_STEP_BLOCKED;
+        }
         /* Same owner, no event dispatch between marker and FSM transition.
          * A later producer may queue, but cannot undo this promotion. */
         (void)wifi_tx_event(o->tx, WIFI_EVENT_PROMOTION_ADMIT, t);
+        release_owner_turn(o);
         return WIFI_OWNER_STEP_PROMOTION;
     }
     /* Poll/deliver storage completion on this owner only. Reserve ordering
@@ -766,7 +810,7 @@ static wifi_owner_step_t owner_step(wifi_owner_handoff_t *o, wifi_owner_apply_re
     wifi_storage_completion_t completion;
     bool delivered = wifi_recovery_completion(o->recovery, &completion) &&
                      wifi_recovery_deliver(o->recovery, o->tx, &completion);
-    atomic_fetch_and_explicit(&o->control, ~OWNER_ACTION, memory_order_release);
+    atomic_fetch_and_explicit(&o->control, ~(OWNER_ACTION | OWNER_TURN), memory_order_release);
     return delivered ? WIFI_OWNER_STEP_RECOVERY : WIFI_OWNER_STEP_IDLE;
 }
 
