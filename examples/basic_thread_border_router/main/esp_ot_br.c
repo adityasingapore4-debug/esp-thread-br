@@ -11,6 +11,9 @@
 #if CONFIG_UN_GATEWAY_DEV_WIFI_SYNTHETIC_SELFTEST
 #include "runtime_owner.h"
 #endif
+#if CONFIG_UN_GATEWAY_DEV_WIFI_BLE_QUALIFICATION
+#include "wifi_ble_runtime.h"
+#endif
 
 #include "esp_check.h"
 #include "esp_err.h"
@@ -273,13 +276,13 @@ void app_main(void)
         esp_openthread_get_instance()) ? ESP_OK : ESP_FAIL);
     ESP_ERROR_CHECK(universal_node_gateway_start());
 #else
-#if CONFIG_UN_GATEWAY_DEV_P4_TLS_SMOKE
-    /* FC61 TLS development probe must not enter the canonical uncommissioned
+#if CONFIG_UN_GATEWAY_DEV_P4_TLS_SMOKE || CONFIG_UN_GATEWAY_DEV_WIFI_BLE_QUALIFICATION
+    /* Development probes must not enter the canonical uncommissioned
      * Joiner path when persisted P2 state is incomplete or inconsistent:
      * that path is allowed to clear orphaned OpenThread Datasets.
      * Production/normal commissioning behavior remains unchanged. */
     if (provisioning_v2_lifecycle() != PROVISIONING_V2_LIFECYCLE_NORMAL) {
-        ESP_LOGE(TAG, "DEV TLS probe refuses OpenThread startup: P2 lifecycle is not NORMAL");
+        ESP_LOGE(TAG, "DEV probe refuses OpenThread startup: P2 lifecycle is not NORMAL");
         return;
     }
 #endif
@@ -291,6 +294,13 @@ void app_main(void)
     ESP_ERROR_CHECK(thread_runtime_attach_existing_instance(
         esp_openthread_get_instance()) ? ESP_OK : ESP_FAIL);
     dev_heap_snapshot("after_thread_runtime_attach");
+#if CONFIG_UN_GATEWAY_DEV_WIFI_BLE_QUALIFICATION
+    /* Register the explicit qualification callback before starting NimBLE.
+     * Existing BLE Auth initialization binds its canonical service before
+     * the first host callback; this fixture creates no Auth owner. */
+    ESP_ERROR_CHECK(wifi_ble_runtime_start() ? ESP_OK : ESP_FAIL);
+    dev_heap_snapshot("after_wifi_ble_dev_owner_start");
+#endif
     ESP_ERROR_CHECK(universal_node_gateway_start_provisioning_carrier());
     dev_heap_snapshot("after_ble_carrier_start");
 #if CONFIG_UN_GATEWAY_DEV_P4_AUTH_PREPARE

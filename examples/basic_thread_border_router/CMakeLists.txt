@@ -7,6 +7,14 @@ cmake_minimum_required(VERSION 3.5)
 # nonzero BOARD_RELAY_COUNT without any Gateway-specific firmware branch.
 add_compile_definitions(BOARD_RELAY_COUNT=0)
 
+# Explicit build-wide qualification ABI, never a default/release profile.
+# The matching Kconfig opt-in is required below; inconsistent profiles fail.
+option(UN_GATEWAY_WIFI_BLE_QUALIFY "DEV-only physical BLE Wi-Fi fixture" OFF)
+if(UN_GATEWAY_WIFI_BLE_QUALIFY)
+    add_compile_definitions(UN_ADR091_COMMAND_QUALIFICATION=1
+                            UN_ADR091_PHYSICAL_BLE_QUALIFICATION=1)
+endif()
+
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/universal_node_firmware.cmake")
 
 set(EXTRA_COMPONENT_DIRS
@@ -91,6 +99,13 @@ set(EXTRA_COMPONENT_DIRS
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(esp_ot_br)
+
+if(UN_GATEWAY_WIFI_BLE_QUALIFY AND NOT CONFIG_UN_GATEWAY_DEV_WIFI_BLE_QUALIFICATION)
+    message(FATAL_ERROR "Physical BLE qualification requires explicit matching sdkconfig opt-in")
+endif()
+if(CONFIG_UN_GATEWAY_DEV_WIFI_BLE_QUALIFICATION AND NOT UN_GATEWAY_WIFI_BLE_QUALIFY)
+    message(FATAL_ERROR "Physical BLE qualification requires build-wide -DUN_GATEWAY_WIFI_BLE_QUALIFY=ON")
+endif()
 
 # ESP-IDF's Border Router OpenThread archive references the managed mDNS
 # component.  Keep that dependency on the OpenThread owner so static-link

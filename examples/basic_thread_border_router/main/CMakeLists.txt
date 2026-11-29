@@ -13,6 +13,12 @@ if(CONFIG_UN_GATEWAY_DEV_PSRAM)
     idf_component_optional_requires(PRIVATE esp_psram esp_https_server)
 endif()
 
+# Development-only profiles are mutually exclusive. The new physical
+# qualification uses the same isolated component, not the old self-test task.
+if(CONFIG_UN_GATEWAY_DEV_WIFI_BLE_QUALIFICATION)
+    idf_component_optional_requires(PRIVATE gateway_wifi_synthetic_selftest)
+endif()
+
 # Development-only self-test component has no external ingress.
 if(CONFIG_UN_GATEWAY_DEV_WIFI_SYNTHETIC_SELFTEST)
     idf_component_optional_requires(PRIVATE gateway_wifi_synthetic_selftest)

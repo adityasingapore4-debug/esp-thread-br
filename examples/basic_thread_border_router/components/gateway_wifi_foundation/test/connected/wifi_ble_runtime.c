@@ -1,0 +1,185 @@
+#include "wifi_ble_runtime.h"
+#include "wifi_command_qualification.h"
+#include "ble_wifi_qualification.h"
+#include "esp_timer.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+#include "sdkconfig.h"
+#include <string.h>
+
+#if !CONFIG_UN_GATEWAY_DEV_WIFI_BLE_QUALIFICATION || CONFIG_UN_GATEWAY_G1A_ENABLE_PRODUCT_TRAFFIC || \
+    CONFIG_UN_GATEWAY_DEV_WIFI_SYNTHETIC_SELFTEST || CONFIG_UN_GATEWAY_DEV_P4_TLS_SMOKE || \
+    CONFIG_SECURE_BOOT || CONFIG_SECURE_FLASH_ENC_ENABLED
+#error "Forbidden physical Wi-Fi qualification profile"
+#endif
+
+/* This is the accepted owner composition, not the isolated self-test FSM
+ * driver. Only the backend is simulated. No esp_wifi/NVS API is reachable.
+ * One task owns tx/recovery/scan. The host submits guarded requests and
+ * performs terminal delivery from copied, secret-free replies. */
+#define OWNER_STACK_BYTES 6144u
+#define REPLY_QUEUE_DEPTH 2u
+static const char *TAG = "adr091_ble_dev";
+typedef struct {
+    uint8_t slot[2][WIFI_STORE_RECORD_MAX];
+    size_t length[2];
+} ram_disk_t;
+typedef struct {
+    ram_disk_t disk;
+    wifi_storage_t storage;
+    wifi_recovery_t recovery;
+    wifi_tx_t tx;
+    wifi_owner_handoff_t owner;
+    QueueHandle_t replies;
+} runtime_t;
+static runtime_t s_runtime;
+static bool s_started;
+static uint64_t monotonic_ms(void *ctx) { (void)ctx; return (uint64_t)esp_timer_get_time()/1000u; }
+static wifi_io_result_t read_slot(void *ctx,unsigned slot,uint8_t *p,size_t cap,size_t *n)
+{
+    ram_disk_t *d = ctx;
+    if (!d || slot > 1u || !p || !n) return WIFI_IO_ERROR;
+    *n = 0;
+    if (!d->length[slot]) return WIFI_IO_MISSING;
+    if (d->length[slot] > cap) return WIFI_IO_INVALID;
+    *n = d->length[slot];
+    memcpy(p,d->slot[slot],*n);
+    return WIFI_IO_OK;
+}
+static bool write_slot(void *ctx,unsigned slot,const uint8_t *p,size_t n)
+{
+    ram_disk_t *d = ctx;
+    if (!d || slot > 1u || !p || n > WIFI_STORE_RECORD_MAX) return false;
+    memcpy(d->slot[slot],p,n);
+    d->length[slot] = n;
+    return true;
+}
+static bool ram_ok(void *ctx) { return ctx != NULL; }
+
+/* A hard byte allowlist BEFORE canonical Apply ingress. Only the historical
+ * synthetic TEST/syntheti fixture is accepted, with a caller-selected nonzero
+ * transaction ID. Real Wi-Fi credentials must never be sent to this build.
+ * The canonical codec and Admin descriptor still verify the exact payload. */
+static bool fixture_payload(const control_frame_parsed_t *f)
+{
+    if (!f || f->command != CMD_GATEWAY_WIFI || !f->payload || f->payload_len < 4u)
+        return false;
+    const uint8_t *p = f->payload;
+    if (p[1] != 3u) return f->payload_len <= 20u;
+    return f->payload_len == 36u && p[0] == 1u && !p[2] && !p[3] &&
+        p[20] == 1u && p[21] == 4u && p[22] == 8u && !p[23] &&
+        memcmp(p+24,"TESTsyntheti",12u) == 0;
+}
+static bool ingress(uint16_t conn,uint8_t *frame,uint16_t len,void *arg)
+{
+    runtime_t *r = arg;
+    control_frame_parsed_t parsed;
+    if (!control_frame_parse(frame,len,&parsed) || !fixture_payload(&parsed)) return false;
+    wifi_qualification_reply_t reply;
+    wifi_qualification_submit_t result =
+        wifi_qualification_apply(&r->owner,conn,frame,len,&reply);
+    if (result == WIFI_QUALIFICATION_REPLY_READY)
+        return wifi_qualification_reply_submit(&reply);
+    return result == WIFI_QUALIFICATION_QUEUED;
+}
+static void poll_reply(void *arg)
+{
+    runtime_t *r = arg;
+    wifi_qualification_reply_t reply;
+    if (xQueueReceive(r->replies,&reply,0u) == pdTRUE)
+        (void)wifi_qualification_reply_submit(&reply);
+}
+static void publish_reply(runtime_t *r,wifi_qualification_reply_t *reply)
+{
+    if (!reply->ticket) return;
+    if (xQueueSend(r->replies,reply,0u) != pdTRUE) {
+        /* Transport delivery failure, not a lost admitted owner event.
+         * Do not block lifecycle progress on an unavailable host. */
+        wifi_qualification_reply_discard(reply);
+        ESP_LOGW(TAG,"DEV response queue full; exact ticket retired");
+    } else {
+        memset(reply,0,sizeof(*reply)); /* transferred by value */
+    }
+}
+static void synthetic_radio(runtime_t *r)
+{
+    wifi_owner_token_t token;
+    if (!wifi_owner_active_token(&r->owner,&token)) return;
+    const uint64_t t = monotonic_ms(NULL);
+    wifi_event_t event;
+    switch (r->tx.state) {
+    case WIFI_TX_CONNECTING: event = WIFI_EVENT_ASSOCIATED; break;
+    case WIFI_TX_VALIDATING_IP: event = WIFI_EVENT_IP_READY; break;
+    case WIFI_TX_STABILITY:
+        if (t < r->tx.stable_ms || t-r->tx.stable_ms < 5000u) return;
+        event = WIFI_EVENT_STABILITY_COMPLETE;
+        break;
+    case WIFI_TX_ROLLBACK: event = WIFI_EVENT_ROLLBACK_SUCCESS; break;
+    default: return;
+    }
+    /* A rejected event is retried on the next scheduled step for the same
+     * active identity/state; no late callback or inferred hardware success. */
+    (void)wifi_owner_post_event(&r->owner,&token,event);
+}
+static void synthetic_scan(runtime_t *r)
+{
+    wifi_owner_scan_token_t token;
+    if (!wifi_owner_scan_job(&r->owner,&token)) return;
+    /* Fixed non-secret maximum-size snapshot for actual BLE fragmentation.
+     * No external scan worker exists in this profile; immediately quiescent. */
+    wifi_scan_entry_t entries[8] = {0};
+    for (size_t i=0;i<8u;++i) {
+        entries[i].ssid_len = 32u;
+        entries[i].security = 1u;
+        entries[i].rssi = -45;
+        entries[i].channel = 6u;
+        memset(entries[i].ssid,(int)('A'+i),32u);
+    }
+    (void)wifi_owner_scan_complete(&r->owner,token,true,entries,8u,true);
+}
+static void owner_task(void *arg)
+{
+    runtime_t *r = arg;
+    TickType_t period = pdMS_TO_TICKS(10u);
+    if (!period) period = 1u;
+    for (;;) {
+        synthetic_radio(r);
+        wifi_qualification_reply_t reply;
+        (void)wifi_qualification_step(&r->owner,&reply);
+        publish_reply(r,&reply);
+        synthetic_scan(r);
+        /* RAM-only synchronous work on this owner; physical NVS/radio
+         * workers must be separately dispatched in the next milestone. */
+        wifi_storage_job_t job;
+        if (wifi_recovery_job(&r->recovery,&job))
+            (void)wifi_recovery_worker_run(&r->recovery,&job);
+        vTaskDelay(period);
+    }
+}
+bool wifi_ble_runtime_start(void)
+{
+    if (s_started) return false;
+    runtime_t *r = &s_runtime;
+    wifi_store_io_t io = {&r->disk,read_slot,write_slot,ram_ok,ram_ok};
+    wifi_recovery_hooks_t hooks = {NULL,monotonic_ms,NULL};
+    if (!wifi_storage_init(&r->storage,io) ||
+        !wifi_recovery_init(&r->recovery,&r->storage,1u,
+                            (wifi_recovery_policy_t){3u,10000u},hooks) ||
+        !wifi_tx_init(&r->tx,wifi_recovery_interface(&r->recovery)) ||
+        !wifi_owner_handoff_init(&r->owner,&r->tx,&r->recovery)) return false;
+    r->replies = xQueueCreate(REPLY_QUEUE_DEPTH,sizeof(wifi_qualification_reply_t));
+    if (!r->replies) return false;
+    if (!ble_wifi_dev_register(ingress,poll_reply,r)) {
+        vQueueDelete(r->replies);
+        return false;
+    }
+    /* Startup failure is fatal in app_main; no host is started in that case.
+     * Boot-lifetime objects are not reinitialized, destroyed or rebound. */
+    if (xTaskCreate(owner_task,"adr091_ble_dev",OWNER_STACK_BYTES,r,5,NULL) != pdPASS)
+        return false;
+    s_started = true;
+    ESP_LOGW(TAG,"DEV ONLY: synthetic Wi-Fi BLE owner; no real credentials or radio");
+    return true;
+}
