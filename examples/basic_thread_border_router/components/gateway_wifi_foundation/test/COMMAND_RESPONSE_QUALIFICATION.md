@@ -77,3 +77,5 @@ installed; bounded abort completion remains a connected-runtime requirement.
 Maximum reply body is now 296 bytes, encoded by existing codec; exact delivery
 and fragment cleanup unchanged. Callers must use the extended owner step for
 Local replies. No production guards changed; no source tests run by editor.
+
+Boundary tests: `QUALIFICATION=1 UN_FIRMWARE_ROOT=/path/to/firmware bash test/run_owner_handoff_tests.sh` from this foundation directory. Existing normal mode retained. Tests use stubbed firmware authority, actual Gateway FSM/recovery and canonical result normalization; independent cross-repo validation remains required. Source not compiled by editor.

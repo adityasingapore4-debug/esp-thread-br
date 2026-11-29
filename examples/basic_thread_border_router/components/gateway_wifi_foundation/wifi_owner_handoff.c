@@ -463,7 +463,10 @@ bool wifi_owner_scan_job(wifi_owner_handoff_t *o, wifi_owner_scan_token_t *out)
     if (!o || !out) return false;
     scan_poll(o);
     wifi_owner_scan_t *s = &o->scan;
-    if (!s->running || s->dispatched || s->abort) return false;
+    if (!s->running || s->dispatched || s->abort ||
+        (state(o) & CLOSED) ||
+        ble_connection_context_wifi_owner_apply_if_current(s->binding,NULL,NULL) !=
+            BLE_WIFI_OWNER_CURRENT) return false;
     s->dispatched = true;
     *out = (wifi_owner_scan_token_t){o->recovery->epoch, s->serial};
     return true;
@@ -556,7 +559,7 @@ static void execute_scan(wifi_owner_handoff_t *o, const wifi_owner_local_request
 {
     wifi_owner_scan_t *s = &o->scan;
     scan_poll(o);
-    if (!terminal(o->tx->state) || o->recovery->restarting ||
+    if ((state(o) & CLOSED) || !terminal(o->tx->state) || o->recovery->restarting ||
         o->recovery->restart_required || !wifi_recovery_status(o->recovery).quiescent ||
         o->tx->boundary_unresolved || (s->running &&
         (s->abort || !same_binding(s->binding,q->binding)))) {

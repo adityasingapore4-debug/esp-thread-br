@@ -230,8 +230,156 @@ static void test_close(void)
     assert(!f.disk.writes);
 }
 
+#ifdef UN_ADR091_COMMAND_QUALIFICATION
+/* Gateway owner boundary evidence only; real ticket claim/ORE transfer is
+ * separately exercised by the independent cross-repository fixture. */
+bool ble_connection_context_wifi_response_clear(uint32_t ticket)
+{
+    (void)ticket;
+    return true;
+}
+static bool local_submit(fixture_t *f,uint8_t operation,uint8_t id,
+                         operation_context_t *op)
+{
+    uint8_t p[20] = {1,operation,0,0,id};
+    control_frame_parsed_t frame = {
+        .version = CONTROL_FRAME_VERSION, .flags = CONTROL_FLAG_ACK_REQUIRED,
+        .origin = 7u, .target = node_identity_get(), .command = CMD_GATEWAY_WIFI,
+        .request_id = 90u, .payload = p,
+        .payload_len = operation <= 2u ? 4u : 20u,
+    };
+    return wifi_owner_submit_local(&f->owner,&frame,op,current,123u);
+}
+static wifi_owner_local_reply_t local_step(fixture_t *f)
+{
+    wifi_owner_local_reply_t reply;
+    assert(wifi_owner_handoff_step_with_local(&f->owner,NULL,&reply) == WIFI_OWNER_STEP_LOCAL);
+    assert(reply.ticket == 123u && reply.origin == node_identity_get() &&
+           reply.target == 7u && reply.request_id == 90u);
+    return reply;
+}
+static wifi_owner_local_reply_t local_call(fixture_t *f,uint8_t op,uint8_t id)
+{
+    operation_context_t admission = {0};
+    assert(local_submit(f,op,id,&admission));
+    assert(admission.admission == OPERATION_ADMISSION_STATUS_ACCEPTED);
+    return local_step(f);
+}
+static void expect_success(const wifi_owner_local_reply_t *r,uint8_t operation,
+                           uint16_t length,uint8_t phase)
+{
+    assert(r->result.result_class == OPERATION_RESULT_CLASS_TERMINAL_SUCCESS &&
+           r->result.domain == OPERATION_RESULT_DOMAIN_SERVICE &&
+           r->body_length == length && r->body[0] == 1u &&
+           r->body[1] == operation && r->body[2] == phase);
+}
+static void expect_failure(const wifi_owner_local_reply_t *r,uint8_t domain,uint8_t code)
+{
+    assert(r->result.result_class == OPERATION_RESULT_CLASS_TERMINAL_FAILURE &&
+           r->result.domain == domain && r->result.code == code && !r->body_length);
+}
+static void test_local_scan(void)
+{
+    fixture_t f; init(&f);
+    wifi_owner_local_reply_t r = local_call(&f,1,0);
+    expect_success(&r,1,12,0);
+    assert(!r.body[8] && !r.body[10] && !r.body[11]);
+    r = local_call(&f,2,0); expect_success(&r,2,8,1);
+    wifi_owner_scan_token_t job;
+    assert(wifi_owner_scan_job(&f.owner,&job));
+    assert(!wifi_owner_scan_job(&f.owner,&job));
+    grant = true;
+    operation_context_t op = {0};
+    assert(apply(&f,1,&op) && !grant && consumed == 1u);
+    wifi_owner_apply_result_t a;
+    assert(wifi_owner_handoff_step(&f.owner,&a) == WIFI_OWNER_STEP_APPLY);
+    assert(a.result == WIFI_START_BUSY && f.tx.state == WIFI_TX_IDLE && !f.disk.writes);
+    check_wiped(&f);
+    wifi_scan_entry_t entries[8] = {0};
+    for (unsigned i=0;i<8u;++i) {
+        entries[i].ssid_len = 32u; entries[i].security = 1u;
+        entries[i].rssi = -40; entries[i].channel = 6u;
+        memset(entries[i].ssid,(int)('A'+i),32u);
+    }
+    f.disk.time = 9999u;
+    assert(wifi_owner_scan_complete(&f.owner,job,true,entries,8u,true));
+    assert(!wifi_owner_scan_complete(&f.owner,job,true,entries,8u,true));
+    r = local_call(&f,2,0); expect_success(&r,2,296,0);
+    assert(r.body[4] == 8u && r.body[5] == 1u);
+    f.disk.time += 29999u;
+    r = local_call(&f,2,0); expect_success(&r,2,296,0);
+    ++f.disk.time;
+    r = local_call(&f,2,0); expect_success(&r,2,8,1);
+    wifi_owner_scan_token_t next;
+    assert(wifi_owner_scan_job(&f.owner,&next));
+    assert(next.serial != job.serial);
+    assert(!wifi_owner_scan_complete(&f.owner,job,true,NULL,0,false));
+    f.disk.time += 10000u;
+    assert(wifi_owner_scan_abort_requested(&f.owner,next));
+    r = local_call(&f,2,0); expect_failure(&r,OPERATION_RESULT_DOMAIN_ADMISSION,5u);
+    grant = true; assert(apply(&f,2,&op) && consumed == 2u);
+    assert(wifi_owner_handoff_step(&f.owner,&a) == WIFI_OWNER_STEP_APPLY);
+    assert(a.result == WIFI_START_BUSY && !f.disk.writes);
+    assert(wifi_owner_scan_complete(&f.owner,next,true,NULL,0,false));
+    r = local_call(&f,2,0); expect_failure(&r,OPERATION_RESULT_DOMAIN_SERVICE,7u);
+    r = local_call(&f,2,0); expect_success(&r,2,8,1);
+    assert(wifi_owner_scan_job(&f.owner,&next));
+    assert(wifi_owner_scan_complete(&f.owner,next,true,NULL,0,false));
+    r = local_call(&f,2,0); expect_success(&r,2,8,2);
+    ++current.local_session; ++current.local_binding_epoch;
+    r = local_call(&f,2,0); expect_success(&r,2,8,1);
+    assert(wifi_owner_scan_job(&f.owner,&next));
+    wifi_owner_handoff_close(&f.owner);
+    assert(wifi_owner_handoff_step(&f.owner,NULL) == WIFI_OWNER_STEP_BLOCKED);
+    assert(wifi_owner_scan_abort_requested(&f.owner,next));
+    assert(wifi_owner_scan_complete(&f.owner,next,false,NULL,0,false));
+    assert(wifi_owner_handoff_step(&f.owner,NULL) == WIFI_OWNER_STEP_BLOCKED);
+    work(&f);
+    assert(wifi_owner_handoff_step(&f.owner,NULL) == WIFI_OWNER_STEP_SHUTDOWN);
+}
+static void test_local_cancel(void)
+{
+    fixture_t f; init(&f);
+    wifi_owner_token_t token = start(&f,1); validate(&f,token);
+    wifi_owner_local_reply_t r = local_call(&f,4,1);
+    expect_success(&r,4,28,1);
+    r = local_call(&f,5,2); expect_failure(&r,OPERATION_RESULT_DOMAIN_SERVICE,4u);
+    operation_context_t op = {0};
+    assert(local_submit(&f,5,1,&op));
+    assert(wifi_owner_handoff_step(&f.owner,NULL) == WIFI_OWNER_STEP_BLOCKED);
+    lost = true;
+    r = local_step(&f); expect_success(&r,5,28,1);
+    assert(f.tx.state == WIFI_TX_ROLLBACK && f.tx.reason == 4u);
+    assert(wifi_owner_handoff_step(&f.owner,NULL) == WIFI_OWNER_STEP_LOSS);
+    event(&f,token,WIFI_EVENT_ROLLBACK_SUCCESS);
+    assert(f.tx.state == WIFI_TX_CANCELLED && !f.disk.writes);
+
+    init(&f); token = start(&f,1); validate(&f,token);
+    assert(wifi_owner_handoff_step(&f.owner,NULL) == WIFI_OWNER_STEP_PROMOTION);
+    r = local_call(&f,5,1); expect_success(&r,5,28,1);
+    assert(f.tx.state == WIFI_TX_COMMITTING && f.tx.deferred_reason == 4u);
+    work(&f);
+    assert(wifi_owner_handoff_step(&f.owner,NULL) == WIFI_OWNER_STEP_RECOVERY);
+    assert(f.tx.state == WIFI_TX_COMMITTED && f.disk.writes == 1u);
+    assert(wifi_owner_handoff_step(&f.owner,NULL) == WIFI_OWNER_STEP_IDLE);
+    r = local_call(&f,5,1); expect_success(&r,5,28,0);
+    assert(r.body[20] == 4u && f.disk.writes == 1u);
+    r = local_call(&f,1,0); expect_success(&r,1,16,0);
+    assert(r.body[7] == 1u && r.body[8] == 1u && r.body[9] == 1u);
+    ++current.local_session; ++current.local_binding_epoch;
+    r = local_call(&f,4,1); expect_failure(&r,OPERATION_RESULT_DOMAIN_SERVICE,4u);
+    r = local_call(&f,5,1); expect_failure(&r,OPERATION_RESULT_DOMAIN_SERVICE,4u);
+    r = local_call(&f,1,0); expect_success(&r,1,16,0);
+    assert(f.disk.writes == 1u && consumed == 1u);
+}
+#endif
+
 int main(void)
 {
+#ifdef UN_ADR091_COMMAND_QUALIFICATION
+    test_local_scan();
+    test_local_cancel();
+#endif
     test_saturated_loss();
     test_ordering();
     test_close();

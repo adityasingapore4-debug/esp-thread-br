@@ -23,7 +23,12 @@ case "${SANITIZER:-none}" in
     thread) flags+=(-fsanitize=thread -fno-omit-frame-pointer -pthread) ;;
     *) echo "Unsupported sanitizer" >&2; exit 1 ;;
 esac
-"${CC:-cc}" "${flags[@]}" "$foundation/wifi_owner_handoff.c" "$foundation/wifi_codec.c" \
+extra=()
+if [[ "${QUALIFICATION:-0}" == 1 ]]; then
+    flags+=(-DUN_ADR091_COMMAND_QUALIFICATION)
+    extra+=("$root/components/operation_context/operation_context.c")
+fi
+"${CC:-cc}" "${flags[@]}" "${extra[@]}" "$foundation/wifi_owner_handoff.c" "$foundation/wifi_codec.c" \
     "$foundation/wifi_transaction.c" "$foundation/wifi_store.c" "$foundation/wifi_recovery.c" \
     "$foundation/test/test_owner_handoff.c" -o "$out/test_owner_handoff"
 "$out/test_owner_handoff"
