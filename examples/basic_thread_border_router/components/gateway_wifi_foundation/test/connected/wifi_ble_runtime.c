@@ -8,6 +8,7 @@
 #include "freertos/queue.h"
 #include "sdkconfig.h"
 #include <string.h>
+#include <stdlib.h>
 
 #if !CONFIG_UN_GATEWAY_DEV_WIFI_BLE_QUALIFICATION || CONFIG_UN_GATEWAY_G1A_ENABLE_PRODUCT_TRAFFIC || \
     CONFIG_UN_GATEWAY_DEV_WIFI_SYNTHETIC_SELFTEST || CONFIG_UN_GATEWAY_DEV_P4_TLS_SMOKE || \
@@ -33,6 +34,10 @@ typedef struct {
     wifi_tx_t tx;
     wifi_owner_handoff_t owner;
     QueueHandle_t replies;
+    /* Host-only completion credits. A credit covers the entire ingress
+     * call, an admitted request awaiting the owner, its queued completion,
+     * and host terminal disposition. Never reset on GAP/host reset. */
+    unsigned reply_credits_used;
 } runtime_t;
 static runtime_t s_runtime;
 static bool s_started;
@@ -77,31 +82,45 @@ static bool ingress(uint16_t conn,uint8_t *frame,uint16_t len,void *arg)
     runtime_t *r = arg;
     control_frame_parsed_t parsed;
     if (!control_frame_parse(frame,len,&parsed) || !fixture_payload(&parsed)) return false;
+    /* Transport admission, before any ticket capture or Admin consumption.
+     * A full credit budget is an ATT-level rejection, not an authorized
+     * business BUSY. Owner-level BUSY still consumes the valid Admin grant. */
+    if (r->reply_credits_used >= REPLY_QUEUE_DEPTH) return false;
+    ++r->reply_credits_used;
     wifi_qualification_reply_t reply;
     wifi_qualification_submit_t result =
         wifi_qualification_apply(&r->owner,conn,frame,len,&reply);
-    if (result == WIFI_QUALIFICATION_REPLY_READY)
-        return wifi_qualification_reply_submit(&reply);
-    return result == WIFI_QUALIFICATION_QUEUED;
+    if (result == WIFI_QUALIFICATION_QUEUED) return true;
+    bool sent = result == WIFI_QUALIFICATION_REPLY_READY &&
+        wifi_qualification_reply_submit(&reply);
+    --r->reply_credits_used;
+    return sent;
 }
 static void poll_reply(void *arg)
 {
     runtime_t *r = arg;
     wifi_qualification_reply_t reply;
-    if (xQueueReceive(r->replies,&reply,0u) == pdTRUE)
-        (void)wifi_qualification_reply_submit(&reply);
+    if (xQueueReceive(r->replies,&reply,0u) != pdTRUE) return;
+    /* A zero ticket is a completion whose canonical construction already
+     * retired its affinity. Even this disposition returns its credit.
+     * All physical submit/discard work stays on the host. */
+    if (reply.ticket) (void)wifi_qualification_reply_submit(&reply);
+    if (!r->reply_credits_used) abort(); /* impossible credit underflow */
+    --r->reply_credits_used;
 }
-static void publish_reply(runtime_t *r,wifi_qualification_reply_t *reply)
+static void publish_reply(runtime_t *r,wifi_owner_step_t step,
+                          wifi_qualification_reply_t *reply)
 {
-    if (!reply->ticket) return;
-    if (xQueueSend(r->replies,reply,0u) != pdTRUE) {
-        /* Transport delivery failure, not a lost admitted owner event.
-         * Do not block lifecycle progress on an unavailable host. */
-        wifi_qualification_reply_discard(reply);
-        ESP_LOGW(TAG,"DEV response queue full; exact ticket retired");
-    } else {
-        memset(reply,0,sizeof(*reply)); /* transferred by value */
-    }
+    if (step != WIFI_OWNER_STEP_APPLY && step != WIFI_OWNER_STEP_LOCAL) return;
+    /* Every admitted request reserved a credit BEFORE publication. Each
+     * APPLY/LOCAL step retires exactly one request and produces exactly one
+     * completion, even if the ticket is zero. Thus at most DEPTH-1 entries
+     * can already be queued for this send. The host alone returns credits.
+     * No BLE mutex, ticket clear, logging or blocking wait on this path.
+     * Failure can only indicate broken internal ownership/accounting; fail
+     * stop this DEV image rather than overwrite/drop a live completion. */
+    if (xQueueSend(r->replies,reply,0u) != pdTRUE) abort();
+    memset(reply,0,sizeof(*reply)); /* transferred by value */
 }
 static void synthetic_radio(runtime_t *r)
 {
@@ -147,8 +166,8 @@ static void owner_task(void *arg)
     for (;;) {
         synthetic_radio(r);
         wifi_qualification_reply_t reply;
-        (void)wifi_qualification_step(&r->owner,&reply);
-        publish_reply(r,&reply);
+        wifi_owner_step_t step = wifi_qualification_step(&r->owner,&reply);
+        publish_reply(r,step,&reply);
         synthetic_scan(r);
         /* RAM-only synchronous work on this owner; physical NVS/radio
          * workers must be separately dispatched in the next milestone. */
