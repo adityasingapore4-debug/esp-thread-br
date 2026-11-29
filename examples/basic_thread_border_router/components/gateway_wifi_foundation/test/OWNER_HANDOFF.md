@@ -53,3 +53,12 @@ atomic lock freedom on both targets, reservation/release ordering, stale tokens,
 busy consumption, close during producer copy, saturation/loss, both promotion
 orders, cancel races, worker restart/unknown disposition, and secret zeroization.
 Do not register 0x42 or flash hardware in this gate.
+
+Boundary unit fixture (not independent real-Auth evidence): from the Gateway
+example directory, set UN_FIRMWARE_ROOT to the accepted firmware source root
+and run `bash components/gateway_wifi_foundation/test/run_owner_handoff_tests.sh`.
+SANITIZER=address, undefined or thread selects the corresponding mode. The
+fixture uses the actual Gateway FSM/recovery/storage with stubbed firmware
+owner APIs; it exercises saturation, loss/cancel ordering, busy consumption
+contract, promotion-first loss, stale tokens, uncertainty and close during
+Apply publication. It does not replace real cross-repository integration tests.

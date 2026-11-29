@@ -55,6 +55,8 @@ static void clear_pending(wifi_owner_handoff_t *o)
     wifi_zero(&o->pending, sizeof(o->pending));
     memset(&o->pending_binding, 0, sizeof(o->pending_binding));
     o->pending_request_id = 0;
+    o->pending_origin = 0;
+    o->pending_target = 0;
 }
 /* Only the owner changes the slot state to VACANT, except a synchronous
  * producer unwinding its own unpublishable reservation. CLOSED survives. */
@@ -134,6 +136,8 @@ bool wifi_owner_submit_apply(wifi_owner_handoff_t *o, const control_frame_parsed
             publish_apply, &publication) && publication.reserved) {
         o->pending = request;
         o->pending_request_id = auth.request_id;
+        o->pending_origin = f->origin;
+        o->pending_target = f->target;
         atomic_fetch_add_explicit(&o->control, READY - FILLING, memory_order_release);
         queued = true;
     } else {
@@ -250,8 +254,10 @@ static ble_wifi_owner_observation_t observe(wifi_owner_handoff_t *o)
         o->binding, NULL, NULL);
     if (result == BLE_WIFI_OWNER_LOST) {
         if ((state(o) & SLOT_MASK) == ACTIVE) latch_loss(o);
-        else if (terminal(o->tx->state) && now(o) >= o->tx->last_ms) {
-            (void)wifi_tx_event(o->tx, WIFI_EVENT_CARRIER_LOST, now(o));
+        else if (terminal(o->tx->state)) {
+            uint64_t t = now(o);
+            if (t < o->tx->last_ms) return BLE_WIFI_OWNER_UNAVAILABLE;
+            (void)wifi_tx_event(o->tx, WIFI_EVENT_CARRIER_LOST, t);
             if (o->tx->carrier_lost) o->binding_valid = false;
         }
     }
@@ -261,8 +267,11 @@ static ble_wifi_owner_observation_t observe(wifi_owner_handoff_t *o)
 static wifi_owner_step_t accept_apply(wifi_owner_handoff_t *o, wifi_owner_apply_result_t *out)
 {
     if (!out) return WIFI_OWNER_STEP_BLOCKED;
-    out->request_id = o->pending_request_id;
-    out->result = WIFI_START_UNAVAILABLE;
+    *out = (wifi_owner_apply_result_t){
+        .request_id = o->pending_request_id, .origin = o->pending_origin,
+        .target = o->pending_target, .binding = o->pending_binding,
+        .result = WIFI_START_UNAVAILABLE,
+    };
     /* Clear old terminal-session replay/cache on confirmed loss before
      * accepting a new candidate. An uncertain prior binding cannot authorize
      * cache reuse across a new installation/session. */
@@ -294,11 +303,14 @@ discard:
 
 static wifi_owner_step_t deliver_event(wifi_owner_handoff_t *o)
 {
+    uint64_t t = now(o);
+    /* Clock regression cannot silently discard an admitted event. Retain
+     * the reservation until time is usable or explicit recovery is chosen. */
+    if (t < o->tx->last_ms) return WIFI_OWNER_STEP_BLOCKED;
     wifi_owner_event_t e = o->event;
     memset(&o->event, 0, sizeof(o->event));
     atomic_fetch_and_explicit(&o->control, ~EVENT_READY, memory_order_release);
     if (!same_token(&e.token, &o->token)) return WIFI_OWNER_STEP_EVENT;
-    uint64_t t = now(o);
     if (e.event == WIFI_EVENT_ROLLBACK_SUCCESS || e.event == WIFI_EVENT_ROLLBACK_FAILED)
         (void)wifi_tx_complete(o->tx, e.event, e.token.id,
                               e.token.prior_generation, e.token.ticket, t);
@@ -360,6 +372,11 @@ wifi_owner_step_t wifi_owner_handoff_step(wifi_owner_handoff_t *o, wifi_owner_ap
      * drop an earlier reservation, but stop later events once loss latches. */
     if (!(s & LOSS_DONE)) (void)observe(o);
     s = state(o);
+    /* VACANT may have become FILLING/READY while observing a previous
+     * terminal binding. In particular close must not clear a live writer. */
+    if ((s & SLOT_MASK) == FILLING || (s & SLOT_MASK) == STARTING ||
+        (s & SLOT_MASK) == CLEARING) return WIFI_OWNER_STEP_BLOCKED;
+    if ((s & SLOT_MASK) == READY) return accept_apply(o, out);
     if (s & EVENT_FILLING) return WIFI_OWNER_STEP_BLOCKED;
     if (s & EVENT_READY) return deliver_event(o);
     if (s & LOSS_PENDING) return deliver_loss(o);

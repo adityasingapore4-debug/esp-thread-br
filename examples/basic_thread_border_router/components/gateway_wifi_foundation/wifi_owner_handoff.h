@@ -32,7 +32,7 @@ typedef struct {
      * The pending request is zeroed before slot reuse. */
     wifi_request_t pending;
     ble_carrier_lifetime_t pending_binding;
-    uint16_t pending_request_id;
+    uint16_t pending_request_id, pending_origin, pending_target;
     /* Immutable during ACTIVE, including event producer reservations. */
     ble_carrier_lifetime_t binding;
     wifi_owner_token_t token;
@@ -53,7 +53,8 @@ typedef enum {
 } wifi_owner_step_t;
 
 typedef struct {
-    uint16_t request_id;
+    uint16_t request_id, origin, target;
+    ble_carrier_lifetime_t binding;
     wifi_start_result_t result;
 } wifi_owner_apply_result_t;
 

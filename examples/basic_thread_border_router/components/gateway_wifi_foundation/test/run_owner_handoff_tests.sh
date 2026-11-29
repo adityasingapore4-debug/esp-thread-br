@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+: "${UN_FIRMWARE_ROOT:?Set UN_FIRMWARE_ROOT to accepted Universal Node firmware directory}"
+foundation="$(cd "$(dirname "$0")/.." && pwd)"
+root="$(cd "$UN_FIRMWARE_ROOT" && pwd)"
+out="$(mktemp -d /tmp/adr091-owner-handoff.XXXXXX)"
+flags=(-std=gnu11 -Wall -Wextra -Werror -g -O0 -I"$foundation")
+for dir in tests/stubs tests tests/support components/utils/include components/node_identity/include \
+    components/ble_bridge/include components/device_core/include components/auth_domains/include \
+    components/response_profile/include components/control_frame/include components/operation_context/include \
+    components/resource_query/include components/rts/include components/unrr/include components/unrs/include \
+    components/command_router/include components/command_coalescer/include components/authorization/include \
+    components/mesh_auth/include components/transport/include components/reverse_route_registry/include \
+    components/addressing/include components/physical_presence/include components/provisioning_v2/include \
+    components/security_root/include components/security_root/private_include components/system_state/include \
+    components/response_transfer/include; do
+    flags+=(-I"$root/$dir")
+done
+case "${SANITIZER:-none}" in
+    none) ;;
+    address) flags+=(-fsanitize=address -fno-omit-frame-pointer -fno-pie -no-pie); export ASAN_OPTIONS=detect_leaks=0 ;;
+    undefined) flags+=(-fsanitize=undefined -fno-omit-frame-pointer); export UBSAN_OPTIONS=halt_on_error=1 ;;
+    thread) flags+=(-fsanitize=thread -fno-omit-frame-pointer -pthread) ;;
+    *) echo "Unsupported sanitizer" >&2; exit 1 ;;
+esac
+"${CC:-cc}" "${flags[@]}" "$foundation/wifi_owner_handoff.c" "$foundation/wifi_codec.c" \
+    "$foundation/wifi_transaction.c" "$foundation/wifi_store.c" "$foundation/wifi_recovery.c" \
+    "$foundation/test/test_owner_handoff.c" -o "$out/test_owner_handoff"
+"$out/test_owner_handoff"
