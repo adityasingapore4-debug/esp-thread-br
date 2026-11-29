@@ -33,6 +33,9 @@ typedef struct {
     wifi_request_t pending;
     ble_carrier_lifetime_t pending_binding;
     uint16_t pending_request_id, pending_origin, pending_target;
+#ifdef UN_ADR091_COMMAND_QUALIFICATION
+    uint32_t pending_reply_ticket;
+#endif
     /* Immutable during ACTIVE, including event producer reservations. */
     ble_carrier_lifetime_t binding;
     wifi_owner_token_t token;
@@ -56,6 +59,9 @@ typedef struct {
     uint16_t request_id, origin, target;
     ble_carrier_lifetime_t binding;
     wifi_start_result_t result;
+#ifdef UN_ADR091_COMMAND_QUALIFICATION
+    uint32_t reply_ticket;
+#endif
 } wifi_owner_apply_result_t;
 
 bool wifi_owner_handoff_init(wifi_owner_handoff_t *, wifi_tx_t *, wifi_recovery_t *);
@@ -64,6 +70,13 @@ bool wifi_owner_handoff_init(wifi_owner_handoff_t *, wifi_tx_t *, wifi_recovery_
  * guarded callback can reserve the slot. No raw payload retained. */
 bool wifi_owner_submit_apply(wifi_owner_handoff_t *, const control_frame_parsed_t *,
                              const command_auth_carrier_t *, operation_context_t *);
+#ifdef UN_ADR091_COMMAND_QUALIFICATION
+/* The reply reservation belongs to the exact ingress Local binding. A
+ * successful canonical grant on a replacement binding cannot publish here. */
+bool wifi_owner_submit_apply_with_reply(wifi_owner_handoff_t *,
+    const control_frame_parsed_t *, const command_auth_carrier_t *,
+    operation_context_t *, ble_carrier_lifetime_t, uint32_t reply_ticket);
+#endif
 /* Owner-only immutable identity for radio/rollback work. Never derive a late
  * callback identity from the presently active transaction. */
 bool wifi_owner_active_token(const wifi_owner_handoff_t *, wifi_owner_token_t *);

@@ -57,6 +57,9 @@ static void clear_pending(wifi_owner_handoff_t *o)
     o->pending_request_id = 0;
     o->pending_origin = 0;
     o->pending_target = 0;
+#ifdef UN_ADR091_COMMAND_QUALIFICATION
+    o->pending_reply_ticket = 0;
+#endif
 }
 /* Only the owner changes the slot state to VACANT, except a synchronous
  * producer unwinding its own unpublishable reservation. CLOSED survives. */
@@ -86,13 +89,30 @@ bool wifi_owner_handoff_init(wifi_owner_handoff_t *o, wifi_tx_t *tx, wifi_recove
 typedef struct {
     wifi_owner_handoff_t *owner;
     bool reserved, busy;
+#ifdef UN_ADR091_COMMAND_QUALIFICATION
+    const ble_carrier_lifetime_t *expected_binding;
+    uint32_t reply_ticket;
+#endif
 } apply_publication_t;
+#ifdef UN_ADR091_COMMAND_QUALIFICATION
+static bool same_binding(ble_carrier_lifetime_t a, ble_carrier_lifetime_t b)
+{
+    return same_ref(a.ref, b.ref) && a.secure_epoch == b.secure_epoch &&
+        a.local_session == b.local_session && a.local_binding_epoch == b.local_binding_epoch &&
+        a.installation_lifetime == b.installation_lifetime &&
+        a.local_created_ms == b.local_created_ms && a.local_deadline_ms == b.local_deadline_ms;
+}
+#endif
 
 static bool publish_apply(const void *metadata, void *argument)
 {
     apply_publication_t *p = argument;
     const ble_carrier_lifetime_t *binding = metadata;
     if (!binding_complete(binding)) return false;
+#ifdef UN_ADR091_COMMAND_QUALIFICATION
+    if (p->expected_binding && !same_binding(*binding, *p->expected_binding))
+        return false;
+#endif
     if (!exchange(p->owner, VACANT, FILLING)) {
         p->busy = true;
         return false;
@@ -104,8 +124,12 @@ static bool publish_apply(const void *metadata, void *argument)
     return true;
 }
 
-bool wifi_owner_submit_apply(wifi_owner_handoff_t *o, const control_frame_parsed_t *f,
-                             const command_auth_carrier_t *carrier, operation_context_t *op)
+static bool submit_apply(wifi_owner_handoff_t *o, const control_frame_parsed_t *f,
+                         const command_auth_carrier_t *carrier, operation_context_t *op
+#ifdef UN_ADR091_COMMAND_QUALIFICATION
+                         , const ble_carrier_lifetime_t *expected_binding, uint32_t reply_ticket
+#endif
+                         )
 {
     if (!op) return false;
     op->admission = OPERATION_ADMISSION_STATUS_MALFORMED;
@@ -131,13 +155,20 @@ bool wifi_owner_submit_apply(wifi_owner_handoff_t *o, const control_frame_parsed
         .channel = f->channel, .value = f->value,
         .business_payload = snapshot, .business_payload_length = f->payload_len,
     };
-    apply_publication_t publication = {.owner = o};
+    apply_publication_t publication = {.owner = o
+#ifdef UN_ADR091_COMMAND_QUALIFICATION
+        , .expected_binding = expected_binding, .reply_ticket = reply_ticket
+#endif
+    };
     if (auth_command_authorize_ble_wifi_admin_operation(&auth, carrier, op,
             publish_apply, &publication) && publication.reserved) {
         o->pending = request;
         o->pending_request_id = auth.request_id;
         o->pending_origin = f->origin;
         o->pending_target = f->target;
+#ifdef UN_ADR091_COMMAND_QUALIFICATION
+        o->pending_reply_ticket = publication.reply_ticket;
+#endif
         atomic_fetch_add_explicit(&o->control, READY - FILLING, memory_order_release);
         queued = true;
     } else {
@@ -149,6 +180,28 @@ done:
     wifi_zero(snapshot, sizeof(snapshot));
     return queued;
 }
+
+bool wifi_owner_submit_apply(wifi_owner_handoff_t *o, const control_frame_parsed_t *f,
+                             const command_auth_carrier_t *carrier, operation_context_t *op)
+{
+    return submit_apply(o, f, carrier, op
+#ifdef UN_ADR091_COMMAND_QUALIFICATION
+        , NULL, 0u
+#endif
+    );
+}
+#ifdef UN_ADR091_COMMAND_QUALIFICATION
+bool wifi_owner_submit_apply_with_reply(wifi_owner_handoff_t *o,
+    const control_frame_parsed_t *f, const command_auth_carrier_t *carrier,
+    operation_context_t *op, ble_carrier_lifetime_t binding, uint32_t reply_ticket)
+{
+    if (!reply_ticket || !binding_complete(&binding)) {
+        if (op) op->admission = OPERATION_ADMISSION_STATUS_AUTHORIZATION_FAILED;
+        return false;
+    }
+    return submit_apply(o, f, carrier, op, &binding, reply_ticket);
+}
+#endif
 
 bool wifi_owner_active_token(const wifi_owner_handoff_t *o, wifi_owner_token_t *out)
 {
@@ -271,6 +324,9 @@ static wifi_owner_step_t accept_apply(wifi_owner_handoff_t *o, wifi_owner_apply_
         .request_id = o->pending_request_id, .origin = o->pending_origin,
         .target = o->pending_target, .binding = o->pending_binding,
         .result = WIFI_START_UNAVAILABLE,
+#ifdef UN_ADR091_COMMAND_QUALIFICATION
+        .reply_ticket = o->pending_reply_ticket,
+#endif
     };
     /* Clear old terminal-session replay/cache on confirmed loss before
      * accepting a new candidate. An uncertain prior binding cannot authorize
