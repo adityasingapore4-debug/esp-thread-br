@@ -8,6 +8,10 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "sdkconfig.h"
+#if CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN
+#include "wifi_real_scan.h"
+#include "wifi_store_nvs.h"
+#endif
 #include <string.h>
 #include <stdlib.h>
 
@@ -31,6 +35,11 @@ typedef struct {
 } ram_disk_t;
 typedef struct {
     ram_disk_t disk;
+#if CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN
+    wifi_nvs_adapter_t nvs;
+    real_scan_result_t scan_result;
+    wifi_scan_entry_t scan_entries[8];
+#endif
     wifi_storage_t storage;
     wifi_recovery_t recovery;
     wifi_tx_t tx;
@@ -45,6 +54,7 @@ typedef struct {
 static runtime_t s_runtime;
 static bool s_started;
 static uint64_t monotonic_ms(void *ctx) { (void)ctx; return (uint64_t)esp_timer_get_time()/1000u; }
+#if !CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN
 static wifi_io_result_t read_slot(void *ctx,unsigned slot,uint8_t *p,size_t cap,size_t *n)
 {
     ram_disk_t *d = ctx;
@@ -65,6 +75,7 @@ static bool write_slot(void *ctx,unsigned slot,const uint8_t *p,size_t n)
     return true;
 }
 static bool ram_ok(void *ctx) { return ctx != NULL; }
+#endif
 
 /* A hard byte allowlist BEFORE canonical Apply ingress. Only the historical
  * synthetic TEST/syntheti fixture is accepted, with a caller-selected nonzero
@@ -76,9 +87,13 @@ static bool fixture_payload(const control_frame_parsed_t *f)
         return false;
     const uint8_t *p = f->payload;
     if (p[1] != 3u) return f->payload_len <= 20u;
+#if CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN
+    return false; /* Scan-only: reject before authentication or storage. */
+#else
     return f->payload_len == 36u && p[0] == 1u && !p[2] && !p[3] &&
         p[20] == 1u && p[21] == 4u && p[22] == 8u && !p[23] &&
         memcmp(p+24,"TESTsyntheti",12u) == 0;
+#endif
 }
 static bool ingress(uint16_t conn,uint8_t *frame,uint16_t len,void *arg)
 {
@@ -127,6 +142,7 @@ static void publish_reply(runtime_t *r,wifi_owner_step_t step,
     if (xQueueSend(r->replies,reply,0u) != pdTRUE) abort();
     memset(reply,0,sizeof(*reply)); /* transferred by value */
 }
+#if !CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN
 static void synthetic_radio(runtime_t *r)
 {
     wifi_owner_token_t token;
@@ -165,6 +181,32 @@ static void synthetic_scan(runtime_t *r)
     }
     (void)wifi_owner_scan_complete(&r->owner,token,true,entries,8u,true);
 }
+#else
+static void real_scan_poll(runtime_t *r)
+{
+    if (real_scan_receive(&r->scan_result)) {
+        real_scan_result_t *result=&r->scan_result;
+        for(unsigned i=0;i<result->count;i++) {
+            r->scan_entries[i].ssid_len=result->entries[i].ssid_len;
+            r->scan_entries[i].security=result->entries[i].security;
+            r->scan_entries[i].rssi=result->entries[i].rssi;
+            r->scan_entries[i].channel=result->entries[i].channel;
+            memcpy(r->scan_entries[i].ssid,result->entries[i].ssid,32u);
+        }
+        wifi_owner_scan_token_t token={result->token.epoch,result->token.serial};
+        (void)wifi_owner_scan_complete(&r->owner,token,true,r->scan_entries,
+                                       result->count,result->truncated);
+        memset(r->scan_entries,0,sizeof(r->scan_entries));
+        memset(result,0,sizeof(*result));
+    }
+    wifi_owner_scan_token_t token;
+    if(wifi_owner_scan_job(&r->owner,&token)) {
+        real_scan_token_t job={token.epoch,token.serial};
+        if(!real_scan_submit(job))
+            (void)wifi_owner_scan_complete(&r->owner,token,false,NULL,0u,false);
+    }
+}
+#endif
 static void storage_worker(void *arg)
 {
     runtime_t *r = arg;
@@ -181,13 +223,19 @@ static void owner_task(void *arg)
     if (!period) period = 1u;
     BLE_STACK_DIAG("gateway_owner_start", "gateway_owner");
     for (;;) {
+#if !CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN
         synthetic_radio(r);
+#endif
         wifi_qualification_reply_t reply;
         wifi_owner_step_t step = wifi_qualification_step(&r->owner,&reply);
         if (step != WIFI_OWNER_STEP_IDLE && step != WIFI_OWNER_STEP_BLOCKED)
             BLE_STACK_DIAG("gateway_owner_step", "gateway_owner");
         publish_reply(r,step,&reply);
+#if CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN
+        real_scan_poll(r);
+#else
         synthetic_scan(r);
+#endif
         /* Jobs contain copied identity only. Send each dispatch stamp once;
          * delayed stale jobs remain harmless and cannot overwrite a new job. */
         wifi_storage_job_t job;
@@ -203,7 +251,13 @@ bool wifi_ble_runtime_start(void)
 {
     if (s_started) return false;
     runtime_t *r = &s_runtime;
+#if CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN
+    wifi_store_io_t io = wifi_nvs_boundary(&r->nvs);
+    if (!real_scan_start())
+        ESP_LOGE(TAG,"DEV scan unavailable; BLE carrier remains enabled");
+#else
     wifi_store_io_t io = {&r->disk,read_slot,write_slot,ram_ok,ram_ok};
+#endif
     wifi_recovery_hooks_t hooks = {NULL,monotonic_ms,NULL};
     if (!wifi_storage_init(&r->storage,io) ||
         !wifi_recovery_init(&r->recovery,&r->storage,1u,
@@ -230,6 +284,10 @@ bool wifi_ble_runtime_start(void)
     if (xTaskCreate(owner_task,"adr091_ble_dev",OWNER_STACK_BYTES,r,5,NULL) != pdPASS)
         return false;
     s_started = true;
+#if CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN
+    ESP_LOGW(TAG,"DEV ONLY: real scan, no station connection or credential writes");
+#else
     ESP_LOGW(TAG,"DEV ONLY: synthetic Wi-Fi BLE owner; no real credentials or radio");
+#endif
     return true;
 }

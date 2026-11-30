@@ -4,7 +4,7 @@
 # still contain no synthetic runtime sources or startup hook.
 set(wifi_fixture_requires esp_timer freertos esp_hw_support ble_bridge device_core auth_domains
     node_identity control_frame operation_context response_profile
-    response_transfer control_response_consumer)
+    response_transfer control_response_consumer esp_wifi esp_netif nvs_flash)
 if(CONFIG_UN_GATEWAY_DEV_WIFI_BLE_QUALIFICATION)
     set(foundation "${CMAKE_CURRENT_LIST_DIR}/../gateway_wifi_foundation")
     idf_component_register(SRCS
@@ -18,6 +18,11 @@ if(CONFIG_UN_GATEWAY_DEV_WIFI_BLE_QUALIFICATION)
         INCLUDE_DIRS "${foundation}/test/connected"
         PRIV_INCLUDE_DIRS "${foundation}"
         REQUIRES ${wifi_fixture_requires})
+    if(CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN)
+        target_sources(${COMPONENT_LIB} PRIVATE
+            "${foundation}/test/connected/wifi_real_scan.c"
+            "${foundation}/wifi_store_nvs.c")
+    endif()
     # Native S32C1I is restricted to the owner control word in internal
     # DRAM, enforced by wifi_owner_handoff_init. Leave the IDF PSRAM
     # workaround active for every other TU (including recovery and runtime).

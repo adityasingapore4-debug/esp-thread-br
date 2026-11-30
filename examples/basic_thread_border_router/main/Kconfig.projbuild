@@ -39,6 +39,17 @@ config UN_GATEWAY_DEV_WIFI_BLE_QUALIFICATION
         No real Wi-Fi configuration, NVS writes by this fixture, HTTPS
         listener or production command registration. Never release this build.
 
+config UN_GATEWAY_DEV_WIFI_REAL_SCAN
+    bool "Real Wi-Fi scan qualification (development only)"
+    depends on UN_GATEWAY_DEV_WIFI_BLE_QUALIFICATION
+    depends on !ESP_WIFI_NVS_ENABLED
+    depends on !OPENTHREAD_CLI_WIFI
+    default n
+    help
+        Replaces only the synthetic scan with an actual blocking SDK scan on
+        a dedicated worker. Apply is rejected; no station connection or Wi-Fi
+        credential write is permitted. Never enable in a release image.
+
 config UN_GATEWAY_DEV_P4_AUTH_PREPARE
     bool "Prepare P4 Local authentication runtime (development only)"
     depends on !UN_GATEWAY_G1A_ENABLE_PRODUCT_TRAFFIC
