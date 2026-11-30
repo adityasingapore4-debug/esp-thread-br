@@ -3,11 +3,38 @@
 #include <limits.h>
 #include <string.h>
 
+#ifdef ESP_PLATFORM
+#include "sdkconfig.h"
+#if CONFIG_IDF_TARGET_ESP32S3
+#include "esp_memory_utils.h"
+#include <stddef.h>
+#endif
+#endif
+
 /* A single atomic word orders reservations, cancellation publication,
  * sticky loss and promotion admission. No additional mutex or waiting
  * operation is used by a callback under the carrier fence. */
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2 && UINT_MAX >= 0xffffffffu,
                "owner handoff requires lock-free 32-bit unsigned atomics");
+#if defined(ESP_PLATFORM) && CONFIG_IDF_TARGET_ESP32S3
+/* S32C1I cannot address PSRAM. The owner TU uses native C11 atomics
+ * even when IDF disables them globally for the PSRAM workaround.
+ * Validate before dereferencing/initializing the caller's object.
+ * All accesses to control remain in this TU for its entire lifetime. */
+_Static_assert(sizeof(atomic_uint) == 4u && _Alignof(atomic_uint) >= 4u,
+               "S3 control word must be aligned and exactly 32 bits");
+static bool owner_control_in_dram(const wifi_owner_handoff_t *o)
+{
+    const uintptr_t base = (uintptr_t)o;
+    if (!base || base % _Alignof(wifi_owner_handoff_t)) return false;
+    const uintptr_t start = base + offsetof(wifi_owner_handoff_t, control);
+    if (start < base || start % _Alignof(atomic_uint) ||
+        start > UINTPTR_MAX - (sizeof(atomic_uint) - 1u)) return false;
+    const uintptr_t end = start + sizeof(atomic_uint) - 1u;
+    return esp_ptr_in_dram((const void *)start) &&
+           esp_ptr_in_dram((const void *)end);
+}
+#endif
 enum {
     SLOT_MASK = 7u, VACANT = 0u, FILLING = 1u, READY = 2u, ACTIVE = 3u,
     STARTING = 4u, CLEARING = 5u,
@@ -79,6 +106,9 @@ static void release_slot(wifi_owner_handoff_t *o, unsigned slot)
 
 bool wifi_owner_handoff_init(wifi_owner_handoff_t *o, wifi_tx_t *tx, wifi_recovery_t *r)
 {
+#if defined(ESP_PLATFORM) && CONFIG_IDF_TARGET_ESP32S3
+    if (!owner_control_in_dram(o)) return false;
+#endif
     if (!o || !tx || !r || !r->initialized || !r->hooks.now_ms ||
         tx->store.ctx != r || tx->state != WIFI_TX_IDLE ||
         !tx->previous_loaded || r->state != WIFI_REC_IDLE ||

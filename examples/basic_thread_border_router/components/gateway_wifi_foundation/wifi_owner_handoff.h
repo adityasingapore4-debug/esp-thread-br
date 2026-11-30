@@ -11,6 +11,14 @@
  * submit_apply/post_event/post_cancel/close. No task, wire registration,
  * radio or NVS activation here. Keep the object, tx and recovery alive
  * until all producers and workers have been joined. Init once, before use.
+ * On ESP32-S3 the entire aligned control word must reside in internal DRAM;
+ * init rejects incompatible addresses before writing the object. Use
+ * static internal DRAM or allocate with MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT
+ * (ordinary malloc can select PSRAM). Honor init failure: do not call any
+ * other API on a rejected object. Never copy/move a live owner or access
+ * its control word outside wifi_owner_handoff.c. For S3 with the IDF
+ * PSRAM atomic workaround, compile that TU alone with native atomics;
+ * preserve the SDK workaround everywhere else and do not mix accessors.
  * The trusted future BLE dispatcher must supply actual local BLE provenance;
  * these internal APIs are not externally callable authorization endpoints. */
 typedef struct {

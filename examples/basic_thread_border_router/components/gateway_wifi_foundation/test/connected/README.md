@@ -89,3 +89,45 @@ Completion credit invariant passed tested schedules and reviewed single-host/one
 Build measurements: default 1357136 bytes, qualification 1376688, standalone 1366688; free in 2097152-byte app slot 740016/720464/730464 respectively. Qualification delta +19552 bytes image, DIRAM BSS 150768 -> 152936, DATA 17408 unchanged. Runtime object reported 1816 bytes; queue payloads 2 x 324 = 648 excluding metadata. Owner and NimBLE stack allocations 6144 bytes each from prior report. No actual runtime high-water or heap measurements, build profile equivalence to FC61 known-good configuration or hardware deployment established.
 
 **Next: manual physical BLE qualification with existing HIL serial observation.** User explicitly wants manual checkout/backup/flashing/BLE operations to save Codex quota; HIL has no Bluetooth access. No HIL Bluetooth extension required. Codex stops at independent review/build artifacts. Before deployment verify exact candidate artifact provenance and resolved SDK configuration against FC61 known-good PSRAM profile, live partition layout/active OTA metadata and verified restorable backups. Previous FC61 hardware reference used PSRAM, external NimBLE allocation, external BSS/message pool and SDK Wi-Fi NVS disabled; the new profile excludes TLS smoke, and the previous DEV_PSRAM marker depends on TLS smoke, so do not blindly reuse that flag or equate a fresh default build with a hardware-ready memory profile. Verify actual effective settings. No bootloader, partition table, OTA metadata or NVS write authorized by this record. Manual phone client must use actual existing Local/Admin SCRAM, fixed synthetic TEST/syntheti Apply only; inspect actual Companion capabilities before choosing manual test interface. Physical notification/GAP/reset order, peer receipt, all five physical commands, actual scheduling/stack/heap, radio/timer retention during validation, real scan/radio/backend abort, production storage, coexistence and Companion integration remain open. No hardware flashed, no frozen ADR modification or production registration. M4W.3C-2 BUILD gate accepted; physical/runtime gate remains OPEN.
+
+
+## FC61 PSRAM atomic compatibility correction candidate
+
+The hardware-specific configuration recovered from the previous successful
+FC61 run enables PSRAM and CONFIG_OPENTHREAD_PLATFORM_MSGPOOL_MANAGEMENT,
+with 65 buffers and SDK Wi-Fi NVS disabled. The installed IDF v5.5.4 revision
+735507283d5b2f9fb363a1901172dbd9e847945d already contains that platform
+message pool implementation; historical separate patch provenance was not
+established. The earlier accepted non-PSRAM build does not qualify deployment.
+PSRAM selects CONFIG_STDATOMIC_S32C1I_SPIRAM_WORKAROUND, causing GCC to report
+ATOMIC_INT_LOCK_FREE=1. The SDK helpers dispatch internal addresses to native
+S32C1I and external addresses to a shared critical-section fallback. The latter
+is incompatible with lock-free guarded owner publication. The independent
+disposable feasibility build linked with a per-source override and placement
+check, but was not a deployment candidate.
+
+Retain the existing C11 atomic operations and static lock-free assertion.
+For S3, when the SDK workaround is enabled, only wifi_owner_handoff.c uses
+-mno-disable-hardware-atomics. The init gate checks natural owner alignment and
+the complete four-byte control word range via esp_ptr_in_dram before object
+writes. All production accesses to control remain in this TU; callers must
+honor init failure and preserve stable object lifetime. Use internal DRAM
+static objects or explicitly internal-capability allocations. Recovery mailbox,
+request-ID allocator, BLE host identity and all other TUs retain the SDK
+workaround. No changed state bits, memory orders, locks, wire or authority.
+Future IDF integration of this owner must preserve the per-source rule and
+placement contract; the static assertion remains a fail-closed compile gate.
+
+Cadence Xtensa ISA Summary, Conditional Store Option and S32C1I instruction
+reference, specifies that the atomic pair orders preceding and following
+memory accesses with acquire/release characteristics; adjacent MEMW is not
+in itself a necessary condition for the CAS instruction. This is ISA evidence,
+not proof of exact final compiler scheduling or S3 silicon configuration.
+Reference: https://www.cadence.com/content/dam/cadence-www/global/en_US/documents/tools/silicon-solutions/compute-ip/isa-summary.pdf
+Independently inspect the exact generated acquire/release load/store/CAS/RMW
+sequences, compiler ordering of non-atomic payload copies and S3 internal
+RAM/ATOMCTL assumptions, final placement, effective option order and absence
+of helper/fallback calls in the owner. Validate placement rejection and actual
+cross-core publication/retirement/cancel/loss/promotion/recovery under the
+PSRAM profile. Host tests and sanitizers alone do not qualify physical ordering.
+No hardware access, flash or new build/test evidence from the source editor.
