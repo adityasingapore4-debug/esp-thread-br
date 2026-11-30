@@ -8,8 +8,8 @@
 #include "freertos/task.h"
 #include <string.h>
 
-#if !CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN || CONFIG_ESP_WIFI_NVS_ENABLED || CONFIG_OPENTHREAD_CLI_WIFI
-#error "Real scan requires the development profile, disabled Wi-Fi NVS and disabled legacy Wi-Fi CLI"
+#if !CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN || CONFIG_ESP_WIFI_NVS_ENABLED || CONFIG_OPENTHREAD_CLI_WIFI || CONFIG_UN_GATEWAY_DEV_P4_AUTH_PREPARE
+#error "Real scan requires the development profile, disabled Wi-Fi NVS, legacy Wi-Fi CLI, and P4 preparation"
 #endif
 #define REAL_SCAN_WORKER_STACK_BYTES 4096u
 static const char *TAG="adr091_real_scan";
@@ -17,6 +17,14 @@ static QueueHandle_t s_jobs, s_results;
 static esp_netif_t *s_sta;
 static wifi_ap_record_t s_records[8];
 static bool s_started;
+static portMUX_TYPE s_ready_gate=portMUX_INITIALIZER_UNLOCKED;
+static bool ready(void)
+{
+    portENTER_CRITICAL(&s_ready_gate);
+    bool value=s_started;
+    portEXIT_CRITICAL(&s_ready_gate);
+    return value;
+}
 
 static uint8_t security(wifi_auth_mode_t mode)
 {
@@ -88,7 +96,7 @@ static void scan_worker(void *unused)
 }
 bool real_scan_start(void)
 {
-    if(s_started) return false;
+    if(ready()) return false;
     /* The canonical Thread startup already initialized esp_netif and the
      * default event loop. Never use legacy helper, reconnect or saved config. */
     s_sta=esp_netif_create_default_wifi_sta();
@@ -103,16 +111,18 @@ bool real_scan_start(void)
     s_results=xQueueCreate(1u,sizeof(real_scan_result_t));
     if(!s_jobs || !s_results) return false;
     if(xTaskCreate(scan_worker,"adr091_scan",REAL_SCAN_WORKER_STACK_BYTES,NULL,4,NULL)!=pdPASS) return false;
+    portENTER_CRITICAL(&s_ready_gate);
     s_started=true;
+    portEXIT_CRITICAL(&s_ready_gate);
     BLE_STACK_DIAG("scan_radio_started","app_main");
     ESP_LOGI(TAG,"DEV scan-only Wi-Fi started; driver storage RAM");
     return true;
 }
 bool real_scan_submit(real_scan_token_t token)
 {
-    return s_started && token.epoch && token.serial && xQueueSend(s_jobs,&token,0)==pdTRUE;
+    return ready() && token.epoch && token.serial && xQueueSend(s_jobs,&token,0)==pdTRUE;
 }
 bool real_scan_receive(real_scan_result_t *out)
 {
-    return s_started && out && xQueueReceive(s_results,out,0)==pdTRUE;
+    return ready() && out && xQueueReceive(s_results,out,0)==pdTRUE;
 }

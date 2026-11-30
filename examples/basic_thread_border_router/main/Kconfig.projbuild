@@ -44,6 +44,7 @@ config UN_GATEWAY_DEV_WIFI_REAL_SCAN
     depends on UN_GATEWAY_DEV_WIFI_BLE_QUALIFICATION
     depends on !ESP_WIFI_NVS_ENABLED
     depends on !OPENTHREAD_CLI_WIFI
+    depends on !UN_GATEWAY_DEV_P4_AUTH_PREPARE
     default n
     help
         Replaces only the synthetic scan with an actual blocking SDK scan on

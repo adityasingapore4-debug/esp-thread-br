@@ -9,6 +9,9 @@
 #include "freertos/queue.h"
 #include "sdkconfig.h"
 #if CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN
+#include "freertos/semphr.h"
+#endif
+#if CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN
 #include "wifi_real_scan.h"
 #include "wifi_store_nvs.h"
 #endif
@@ -37,6 +40,7 @@ typedef struct {
     ram_disk_t disk;
 #if CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN
     wifi_nvs_adapter_t nvs;
+    SemaphoreHandle_t host_ready;
     real_scan_result_t scan_result;
     wifi_scan_entry_t scan_entries[8];
 #endif
@@ -118,6 +122,12 @@ static bool ingress(uint16_t conn,uint8_t *frame,uint16_t len,void *arg)
 static void poll_reply(void *arg)
 {
     runtime_t *r = arg;
+#if CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN
+    /* First callback proves the NimBLE host has completed sync. Never wait or
+     * initialize radio from the host; wake only the main startup task. */
+    static bool signalled;
+    if (!signalled) { (void)xSemaphoreGive(r->host_ready); signalled=true; }
+#endif
     wifi_qualification_reply_t reply;
     if (xQueueReceive(r->replies,&reply,0u) != pdTRUE) return;
     BLE_STACK_DIAG("gateway_reply", "nimble_host");
@@ -253,8 +263,6 @@ bool wifi_ble_runtime_start(void)
     runtime_t *r = &s_runtime;
 #if CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN
     wifi_store_io_t io = wifi_nvs_boundary(&r->nvs);
-    if (!real_scan_start())
-        ESP_LOGE(TAG,"DEV scan unavailable; BLE carrier remains enabled");
 #else
     wifi_store_io_t io = {&r->disk,read_slot,write_slot,ram_ok,ram_ok};
 #endif
@@ -267,14 +275,28 @@ bool wifi_ble_runtime_start(void)
         !wifi_owner_handoff_init(&r->owner,&r->tx,&r->recovery)) return false;
     r->replies = xQueueCreate(REPLY_QUEUE_DEPTH,sizeof(wifi_qualification_reply_t));
     r->storage_jobs = xQueueCreate(1u,sizeof(wifi_storage_job_t));
+#if CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN
+    r->host_ready=xSemaphoreCreateBinary();
+    if (!r->host_ready) {
+        if (r->replies) vQueueDelete(r->replies);
+        if (r->storage_jobs) vQueueDelete(r->storage_jobs);
+        return false;
+    }
+#endif
     if (!r->replies || !r->storage_jobs) {
         if (r->replies) vQueueDelete(r->replies);
         if (r->storage_jobs) vQueueDelete(r->storage_jobs);
+#if CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN
+        vSemaphoreDelete(r->host_ready);
+#endif
         return false;
     }
     if (!ble_wifi_dev_register(ingress,poll_reply,r)) {
         vQueueDelete(r->replies);
         vQueueDelete(r->storage_jobs);
+#if CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN
+        vSemaphoreDelete(r->host_ready);
+#endif
         return false;
     }
     /* Startup failure is fatal in app_main; no host is started in that case.
@@ -291,3 +313,12 @@ bool wifi_ble_runtime_start(void)
 #endif
     return true;
 }
+
+#if CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN
+bool wifi_ble_start_real_scan(void)
+{
+    if (!s_started || xSemaphoreTake(s_runtime.host_ready,pdMS_TO_TICKS(5000u))!=pdTRUE)
+        return false;
+    return real_scan_start();
+}
+#endif

@@ -303,6 +303,12 @@ void app_main(void)
 #endif
     ESP_ERROR_CHECK(universal_node_gateway_start_provisioning_carrier());
     dev_heap_snapshot("after_ble_carrier_start");
+#if CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN
+    /* Give the canonical BLE owner its required internal stacks first. A
+     * radio allocation failure leaves BLE available for recovery. */
+    if (!wifi_ble_start_real_scan())
+        ESP_LOGE(TAG,"DEV real scan unavailable; BLE remains enabled");
+#endif
 #if CONFIG_UN_GATEWAY_DEV_P4_AUTH_PREPARE
     /* Prepare only the canonical Local auth/session owners. Network exposure,
      * P4 key selection and HTTPS admission belong to later DEV milestones. */
