@@ -23,6 +23,7 @@
  * performs terminal delivery from copied, secret-free replies. */
 #define OWNER_STACK_BYTES 6144u
 #define REPLY_QUEUE_DEPTH 2u
+#define STORAGE_WORKER_STACK_BYTES 4096u
 static const char *TAG = "adr091_ble_dev";
 typedef struct {
     uint8_t slot[2][WIFI_STORE_RECORD_MAX];
@@ -34,7 +35,8 @@ typedef struct {
     wifi_recovery_t recovery;
     wifi_tx_t tx;
     wifi_owner_handoff_t owner;
-    QueueHandle_t replies;
+    QueueHandle_t replies, storage_jobs;
+    uint64_t dispatched_epoch, dispatched_stamp;
     /* Host-only completion credits. A credit covers the entire ingress
      * call, an admitted request awaiting the owner, its queued completion,
      * and host terminal disposition. Never reset on GAP/host reset. */
@@ -138,7 +140,9 @@ static void synthetic_radio(runtime_t *r)
         if (t < r->tx.stable_ms || t-r->tx.stable_ms < 5000u) return;
         event = WIFI_EVENT_STABILITY_COMPLETE;
         break;
-    case WIFI_TX_ROLLBACK: event = WIFI_EVENT_ROLLBACK_SUCCESS; break;
+    case WIFI_TX_ROLLBACK:
+        if (!wifi_tx_rollback_ready(&r->tx)) return;
+        event = WIFI_EVENT_ROLLBACK_SUCCESS; break;
     default: return;
     }
     /* A rejected event is retried on the next scheduled step for the same
@@ -161,6 +165,15 @@ static void synthetic_scan(runtime_t *r)
     }
     (void)wifi_owner_scan_complete(&r->owner,token,true,entries,8u,true);
 }
+static void storage_worker(void *arg)
+{
+    runtime_t *r = arg;
+    wifi_storage_job_t job;
+    for (;;) {
+        if (xQueueReceive(r->storage_jobs,&job,portMAX_DELAY)==pdTRUE)
+            (void)wifi_recovery_worker_run(&r->recovery,&job);
+    }
+}
 static void owner_task(void *arg)
 {
     runtime_t *r = arg;
@@ -175,11 +188,14 @@ static void owner_task(void *arg)
             BLE_STACK_DIAG("gateway_owner_step", "gateway_owner");
         publish_reply(r,step,&reply);
         synthetic_scan(r);
-        /* RAM-only synchronous work on this owner; physical NVS/radio
-         * workers must be separately dispatched in the next milestone. */
+        /* Jobs contain copied identity only. Send each dispatch stamp once;
+         * delayed stale jobs remain harmless and cannot overwrite a new job. */
         wifi_storage_job_t job;
-        if (wifi_recovery_job(&r->recovery,&job))
-            (void)wifi_recovery_worker_run(&r->recovery,&job);
+        if (wifi_recovery_job(&r->recovery,&job) &&
+            (job.epoch!=r->dispatched_epoch || job.stamp!=r->dispatched_stamp) &&
+            xQueueSend(r->storage_jobs,&job,0u)==pdTRUE) {
+            r->dispatched_epoch=job.epoch; r->dispatched_stamp=job.stamp;
+        }
         vTaskDelay(period);
     }
 }
@@ -193,15 +209,24 @@ bool wifi_ble_runtime_start(void)
         !wifi_recovery_init(&r->recovery,&r->storage,1u,
                             (wifi_recovery_policy_t){3u,10000u},hooks) ||
         !wifi_tx_init(&r->tx,wifi_recovery_interface(&r->recovery)) ||
+        !wifi_recovery_seal_boot(&r->recovery) ||
         !wifi_owner_handoff_init(&r->owner,&r->tx,&r->recovery)) return false;
     r->replies = xQueueCreate(REPLY_QUEUE_DEPTH,sizeof(wifi_qualification_reply_t));
-    if (!r->replies) return false;
+    r->storage_jobs = xQueueCreate(1u,sizeof(wifi_storage_job_t));
+    if (!r->replies || !r->storage_jobs) {
+        if (r->replies) vQueueDelete(r->replies);
+        if (r->storage_jobs) vQueueDelete(r->storage_jobs);
+        return false;
+    }
     if (!ble_wifi_dev_register(ingress,poll_reply,r)) {
         vQueueDelete(r->replies);
+        vQueueDelete(r->storage_jobs);
         return false;
     }
     /* Startup failure is fatal in app_main; no host is started in that case.
      * Boot-lifetime objects are not reinitialized, destroyed or rebound. */
+    if (xTaskCreate(storage_worker,"adr091_store",STORAGE_WORKER_STACK_BYTES,r,4,NULL) != pdPASS)
+        return false;
     if (xTaskCreate(owner_task,"adr091_ble_dev",OWNER_STACK_BYTES,r,5,NULL) != pdPASS)
         return false;
     s_started = true;

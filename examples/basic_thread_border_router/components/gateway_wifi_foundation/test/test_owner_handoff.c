@@ -11,7 +11,7 @@ typedef struct {
     uint8_t slots[2][WIFI_STORE_RECORD_MAX];
     size_t lengths[2];
     uint64_t time;
-    unsigned writes;
+    unsigned writes, reads;
 } disk_t;
 typedef struct {
     disk_t disk;
@@ -68,7 +68,7 @@ ble_wifi_owner_observation_t ble_connection_context_wifi_owner_apply_if_current(
 static wifi_io_result_t rd(void *v,unsigned i,uint8_t *p,size_t cap,size_t *n)
 {
     disk_t *d = v;
-    assert(i < 2); *n = 0;
+    assert(i < 2); ++d->reads; *n = 0;
     if (!d->lengths[i]) return WIFI_IO_MISSING;
     if (d->lengths[i] > cap) return WIFI_IO_INVALID;
     *n = d->lengths[i]; memcpy(p,d->slots[i],*n); return WIFI_IO_OK;
@@ -136,8 +136,15 @@ static wifi_owner_token_t start(fixture_t *f,uint8_t id)
     assert(wifi_owner_active_token(&f->owner,&token));
     return token;
 }
+static void work(fixture_t *f);
 static void event(fixture_t *f,wifi_owner_token_t token,wifi_event_t e)
 {
+    if (e==WIFI_EVENT_ROLLBACK_SUCCESS || e==WIFI_EVENT_ROLLBACK_FAILED) {
+        assert(!wifi_tx_rollback_ready(&f->tx));
+        work(f);
+        assert(wifi_owner_handoff_step(&f->owner,NULL)==WIFI_OWNER_STEP_IDLE);
+        assert(wifi_tx_rollback_ready(&f->tx));
+    }
     assert(wifi_owner_post_event(&f->owner,&token,e));
     assert(wifi_owner_handoff_step(&f->owner,NULL) == WIFI_OWNER_STEP_EVENT);
 }
@@ -251,6 +258,30 @@ static void test_owner_turn_unavailable(void)
     event(&f,token,WIFI_EVENT_ROLLBACK_SUCCESS);
     assert(f.tx.state == WIFI_TX_CANCELLED && !f.disk.writes);
 }
+static void test_rollback_worker_progress(void)
+{
+    fixture_t f; init(&f); wifi_owner_token_t token=start(&f,1);
+    unsigned reads=f.disk.reads;
+    assert(wifi_owner_post_cancel(&f.owner,current.ref,current.local_session,token.id));
+    assert(wifi_owner_handoff_step(&f.owner,NULL)==WIFI_OWNER_STEP_EVENT);
+    assert(f.tx.state==WIFI_TX_ROLLBACK && !wifi_tx_rollback_ready(&f.tx));
+    assert(f.disk.reads==reads);
+    for(unsigned i=0;i<20;i++) {
+        assert(wifi_owner_handoff_step(&f.owner,NULL)==WIFI_OWNER_STEP_IDLE);
+        assert(wifi_owner_post_event(&f.owner,&token,WIFI_EVENT_ASSOCIATED));
+        assert(wifi_owner_handoff_step(&f.owner,NULL)==WIFI_OWNER_STEP_EVENT);
+        assert(!wifi_owner_post_event(&f.owner,&token,WIFI_EVENT_ASSOCIATED));
+        assert(f.disk.reads==reads);
+    }
+    work(&f);
+    assert(wifi_owner_handoff_step(&f.owner,NULL)==WIFI_OWNER_STEP_IDLE);
+    assert(wifi_tx_rollback_ready(&f.tx) && f.disk.reads>reads);
+    reads=f.disk.reads;
+    assert(wifi_owner_post_event(&f.owner,&token,WIFI_EVENT_ROLLBACK_SUCCESS));
+    assert(wifi_owner_handoff_step(&f.owner,NULL)==WIFI_OWNER_STEP_EVENT);
+    assert(f.tx.state==WIFI_TX_CANCELLED && f.disk.reads==reads);
+}
+
 static void test_close(void)
 {
     fixture_t f; init(&f);
@@ -463,6 +494,7 @@ int main(void)
     test_ordering();
     test_owner_turn_radio();
     test_owner_turn_unavailable();
+    test_rollback_worker_progress();
     test_close();
     puts("Gateway owner handoff boundary tests passed (firmware APIs stubbed)");
     return 0;

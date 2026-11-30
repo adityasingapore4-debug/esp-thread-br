@@ -114,6 +114,8 @@ bool wifi_owner_handoff_init(wifi_owner_handoff_t *o, wifi_tx_t *tx, wifi_recove
         !tx->previous_loaded || r->state != WIFI_REC_IDLE ||
         r->restarting || r->restart_required || r->boot_ready ||
         !wifi_recovery_status(r).quiescent) return false;
+    /* Runtime activation permanently closes the boot-only synchronous load. */
+    if (!r->boot_sealed && !wifi_recovery_seal_boot(r)) return false;
     /* First initialization only; never reset a referenced object. */
     memset(o, 0, sizeof(*o));
     o->tx = tx; o->recovery = r;
@@ -746,7 +748,9 @@ static wifi_owner_step_t shutdown_step(wifi_owner_handoff_t *o)
 static bool needs_owner_turn(const wifi_owner_handoff_t *o)
 {
     return o->tx->state == WIFI_TX_VALIDATED ||
-           o->tx->state == WIFI_TX_COMMITTING || terminal(o->tx->state);
+           o->tx->state == WIFI_TX_COMMITTING ||
+           (o->tx->state == WIFI_TX_ROLLBACK && !wifi_tx_rollback_ready(o->tx)) ||
+           terminal(o->tx->state);
 }
 static void release_owner_turn(wifi_owner_handoff_t *o)
 {

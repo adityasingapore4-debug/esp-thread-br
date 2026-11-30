@@ -11,7 +11,7 @@ static wifi_cancel_result_t cancel(void *p) { mock_t *m=p; if(m->cancel_unknown)
 static bool restore(void *p,const wifi_config_t *c,uint32_t g) { mock_t *m=p; (void)c; (void)g; return !m->fail_restore; }
 static void clear(void *p) { mock_t *m=p; wifi_zero(&m->staged,sizeof(m->staged)); m->pending=false; }
 static bool restart(void *p) { mock_t *m=p; if(m->restart_fail) return false; m->pending=false; return true; }
-static wifi_store_t store(mock_t *m) { wifi_store_t s={m,load,stage,cancel,restore,clear,restart}; return s; }
+static wifi_store_t store(mock_t *m) { wifi_store_t s={m,load,stage,cancel,restore,clear,restart,NULL,NULL}; return s; }
 static void promote(mock_t *m) { assert(m->pending); m->committed=m->staged; m->generation=m->staged_generation; m->pending=false; }
 int main(void) {
  uint8_t v[]={1,3,0,0,0,0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff,1,4,8,0,'T','E','S','T','p','a','s','s','w','o','r','d'};

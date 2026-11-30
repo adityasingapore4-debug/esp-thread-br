@@ -7,9 +7,9 @@ typedef enum {
     WIFI_REC_IDLE, WIFI_REC_QUEUED_NOT_EXECUTING, WIFI_REC_EXECUTING,
     WIFI_REC_DURABLE_VERIFIED, WIFI_REC_NOT_PROMOTED_FENCED,
     WIFI_REC_OUTCOME_UNKNOWN, WIFI_REC_RECOVERY_REQUIRED,
-    WIFI_REC_RESTART_REQUIRED
+    WIFI_REC_RESTART_REQUIRED, WIFI_REC_VERIFYING_RESTORE, WIFI_REC_RESTORE_VERIFIED
 } wifi_recovery_state_t;
-typedef enum { WIFI_WORK_PROMOTE, WIFI_WORK_RECOVER, WIFI_WORK_RESTART_SCAN } wifi_work_kind_t;
+typedef enum { WIFI_WORK_PROMOTE, WIFI_WORK_RECOVER, WIFI_WORK_RESTART_SCAN, WIFI_WORK_VERIFY_RESTORE } wifi_work_kind_t;
 /* Metadata only. Copy by value into scheduler queues; never enqueue pointers to
  * mutable job storage. stamp is a unique dispatch capability within this epoch. */
 typedef struct {
@@ -53,7 +53,13 @@ typedef struct {
     atomic_uint_fast32_t mailbox;
     wifi_storage_job_t work, operation;
     wifi_cancel_result_t worker_outcome;
-    bool worker_restart, worker_boot;
+    /* Secret-bearing publication, valid only after the worker has independently
+     * reloaded the durable record and owner acquires MAIL_DONE. The matching
+     * completion consumes it; never a second persistent configuration owner. */
+    wifi_config_t worker_verified, worker_restore;
+    uint32_t worker_verified_generation;
+    bool worker_verified_valid, delivering, boot_sealed, loading_restart;
+    bool worker_restart, worker_boot, worker_restore_valid;
     uint64_t epoch, started_ms, last_ms;
     uint32_t serial, attempts;
     wifi_recovery_state_t state;
@@ -66,6 +72,9 @@ typedef struct {
 bool wifi_recovery_init(wifi_recovery_t *, wifi_storage_t *, uint64_t,
                         wifi_recovery_policy_t, wifi_recovery_hooks_t);
 wifi_store_t wifi_recovery_interface(wifi_recovery_t *);
+/* Call after boot-time wifi_tx_init and before starting the owner. Once sealed,
+ * all later persistent reads are only published by the storage worker. */
+bool wifi_recovery_seal_boot(wifi_recovery_t *);
 /* Future owner's admission adapter. Authorization is supplied/consumed by the
  * existing authority; this only adds storage availability before the accepted
  * FSM start call, including when the FSM itself is currently idle. */

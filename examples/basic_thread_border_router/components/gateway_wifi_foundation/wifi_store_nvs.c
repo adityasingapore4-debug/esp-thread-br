@@ -5,10 +5,28 @@ static const char *const keys[2]={"slot_a","slot_b"};
 /* One serialized storage worker. This latch belongs to the NVS lifetime, not
  * an adapter object. Do not clear it on handle close or adapter replacement. */
 static bool subsystem_uncertain;
-#ifdef WIFI_NVS_ISOLATED_SYNTHETIC_TEST
-static const bool synthetic_writes=true;
+#if defined(WIFI_NVS_DISPOSABLE_HARDWARE_QUALIFICATION) && \
+    (!defined(UN_ADR091_PHYSICAL_BLE_QUALIFICATION) || defined(WIFI_NVS_ISOLATED_SYNTHETIC_TEST))
+#error "Disposable hardware NVS requires the physical BLE qualification profile"
+#endif
+#if defined(WIFI_NVS_ISOLATED_SYNTHETIC_TEST) || defined(WIFI_NVS_DISPOSABLE_HARDWARE_QUALIFICATION)
+static const bool fixture_writes=true;
 #else
-static const bool synthetic_writes=false;
+static const bool fixture_writes=false;
+#endif
+#ifdef WIFI_NVS_DISPOSABLE_HARDWARE_QUALIFICATION
+/* Fail closed on every persistent write: this profile cannot persist customer
+ * credentials even if an upstream qualification guard is accidentally relaxed. */
+static bool disposable_record(const uint8_t *bytes, size_t n)
+{
+    wifi_config_t config={0}; uint32_t generation=0;
+    bool ok=wifi_record_decode(bytes,n,&config,&generation) && generation &&
+        config.mode==1u && config.ssid_len==4u && config.secret_len==8u &&
+        !memcmp(config.ssid,"TEST",4u) &&
+        !memcmp(config.secret,"syntheti",8u);
+    wifi_zero(&config,sizeof(config));
+    return ok;
+}
 #endif
 
 void wifi_nvs_close(wifi_nvs_adapter_t *a)
@@ -45,12 +63,26 @@ static wifi_io_result_t read_slot(void *ctx, unsigned slot, uint8_t *p, size_t c
     if(size>cap || size<16) return WIFI_IO_INVALID;
     err=nvs_get_blob(a->handle,keys[slot],p,&size);
     if(err!=ESP_OK) return WIFI_IO_ERROR;
+#ifdef WIFI_NVS_DISPOSABLE_HARDWARE_QUALIFICATION
+    /* Never adopt an existing valid record containing non-fixture credentials.
+     * Corrupt records still go to the normal two-slot corruption handling. */
+    wifi_config_t decoded={0}; uint32_t generation=0;
+    bool valid=wifi_record_decode(p,size,&decoded,&generation);
+    wifi_zero(&decoded,sizeof(decoded));
+    if(valid && !disposable_record(p,size)) {
+        wifi_zero(p,size);
+        return WIFI_IO_ERROR;
+    }
+#endif
     *n=size; return WIFI_IO_OK;
 }
 static bool write_slot(void *ctx, unsigned slot, const uint8_t *p, size_t n)
 {
     wifi_nvs_adapter_t *a=ctx;
-    if(!synthetic_writes || wifi_nvs_restart_required(a) || slot>1 || n<16 || n>WIFI_STORE_RECORD_MAX) return false;
+    if(!fixture_writes || wifi_nvs_restart_required(a) || slot>1 || n<16 || n>WIFI_STORE_RECORD_MAX) return false;
+#ifdef WIFI_NVS_DISPOSABLE_HARDWARE_QUALIFICATION
+    if(!disposable_record(p,n)) return false;
+#endif
     /* Best-effort capacity guard; shared users may allocate after this check.
      * nvs_set_blob errors remain UNKNOWN, including REMOVE_FAILED. */
     nvs_stats_t stats={0};
@@ -69,7 +101,7 @@ static bool write_slot(void *ctx, unsigned slot, const uint8_t *p, size_t n)
 static bool commit(void *ctx)
 {
     wifi_nvs_adapter_t *a=ctx;
-    if(!synthetic_writes || wifi_nvs_restart_required(a) || !a->opened || !a->writable) return false;
+    if(!fixture_writes || wifi_nvs_restart_required(a) || !a->opened || !a->writable) return false;
     bool ok=nvs_commit(a->handle)==ESP_OK;
     if(!ok) a->uncertain=subsystem_uncertain=true;
     return ok;

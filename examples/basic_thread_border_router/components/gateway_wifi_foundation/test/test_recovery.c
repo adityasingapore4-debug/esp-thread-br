@@ -30,10 +30,11 @@ typedef struct {
     size_t len[2];
     uint64_t now;
     unsigned writes, reopens, reads, commits;
+    unsigned fail_reads_after;
     unsigned reopen_failures;
     fault_t fault;
     bool written, uncertain;
-    gate_t *gate;
+    gate_t *gate, *read_gate;
 } mock_t;
 static bool zero(const void *p, size_t n)
 {
@@ -47,8 +48,17 @@ static wifi_config_t config(unsigned v)
 }
 static wifi_io_result_t read_slot(void *ctx, unsigned slot, uint8_t *p, size_t cap, size_t *n)
 {
-    mock_t *m=ctx; assert(slot<2); m->reads++; *n=0;
-    if(m->uncertain || (m->written && m->fault==READBACK_FAIL)) return WIFI_IO_ERROR;
+    mock_t *m=ctx; assert(slot<2);
+    if(m->read_gate) {
+        gate_t *g=m->read_gate;
+        assert(!pthread_mutex_lock(&g->mutex));
+        g->entered=true; assert(!pthread_cond_signal(&g->cond));
+        while(!g->release) assert(!pthread_cond_wait(&g->cond,&g->mutex));
+        assert(!pthread_mutex_unlock(&g->mutex));
+    }
+    m->reads++; *n=0;
+    if(m->uncertain || (m->fail_reads_after && m->reads>m->fail_reads_after) ||
+       (m->written && m->fault==READBACK_FAIL)) return WIFI_IO_ERROR;
     if(!m->len[slot]) return WIFI_IO_MISSING;
     if(m->len[slot]>cap) return WIFI_IO_INVALID;
     memcpy(p,m->disk[slot],m->len[slot]); *n=m->len[slot]; return WIFI_IO_OK;
@@ -267,6 +277,92 @@ static void *thread_run(void *ctx)
 {
     thread_arg_t *arg=ctx; arg->ran=wifi_recovery_worker_run(arg->c,&arg->job); return NULL;
 }
+static void rollback_worker_boundaries(void)
+{
+    for(unsigned restart=0;restart<2;restart++) {
+        mock_t m={0}; wifi_storage_t storage; wifi_recovery_t c={0}; wifi_tx_t tx;
+        seed(&m,0,1,1); setup(&m,&storage,&c);
+        CHECK(wifi_tx_init(&tx,wifi_recovery_interface(&c)) && wifi_recovery_seal_boot(&c));
+        wifi_request_t request={0}; request.op=3; request.id[0]=7; request.config=config(9);
+        CHECK(wifi_recovery_start_result(&c,&tx,&request,true)==WIFI_START_ACCEPTED);
+        unsigned before=m.reads; CHECK(wifi_tx_event(&tx,WIFI_EVENT_CANCEL,++m.now));
+        CHECK(m.reads==before && tx.state==WIFI_TX_ROLLBACK && !wifi_tx_rollback_ready(&tx));
+        wifi_storage_job_t job; CHECK(wifi_recovery_job(&c,&job));
+        CHECK(job.kind==WIFI_WORK_VERIFY_RESTORE && job.epoch==c.epoch &&
+              job.ticket==tx.ticket && job.generation==tx.generation && !memcmp(job.id,tx.id,16));
+        gate_t gate={PTHREAD_MUTEX_INITIALIZER,PTHREAD_COND_INITIALIZER,false,false};
+        m.read_gate=&gate; thread_arg_t arg={&c,job,false}; pthread_t thread;
+        CHECK(!pthread_create(&thread,NULL,thread_run,&arg));
+        CHECK(!pthread_mutex_lock(&gate.mutex));
+        while(!gate.entered) CHECK(!pthread_cond_wait(&gate.cond,&gate.mutex));
+        CHECK(!pthread_mutex_unlock(&gate.mutex));
+        for(unsigned i=0;i<8;i++) {
+            wifi_recovery_poll(&c);
+            CHECK(wifi_recovery_status(&c).state==WIFI_REC_EXECUTING);
+            CHECK(!wifi_tx_rollback_ready(&tx));
+            CHECK(wifi_recovery_start_result(&c,&tx,&request,true)==WIFI_START_BUSY);
+        }
+        if(restart) { wifi_recovery_request_restart(&c); wifi_recovery_poll(&c);
+                      CHECK(!wifi_recovery_status(&c).quiescent); }
+        CHECK(!pthread_mutex_lock(&gate.mutex)); gate.release=true;
+        CHECK(!pthread_cond_signal(&gate.cond)); CHECK(!pthread_mutex_unlock(&gate.mutex));
+        CHECK(!pthread_join(thread,NULL)); m.read_gate=NULL; CHECK(arg.ran);
+        wifi_recovery_poll(&c); CHECK(zero(&c.worker_restore,sizeof(c.worker_restore)));
+        CHECK(!wifi_recovery_worker_run(&c,&job));
+        if(restart) {
+            CHECK(!wifi_tx_rollback_ready(&tx) && tx.state==WIFI_TX_ROLLBACK);
+            wifi_storage_job_t scan; CHECK(wifi_recovery_job(&c,&scan));
+            CHECK(scan.kind==WIFI_WORK_RESTART_SCAN && scan.stamp!=job.stamp);
+        } else {
+            CHECK(wifi_tx_rollback_ready(&tx));
+            uint8_t wrong[16]; memcpy(wrong,tx.id,16); wrong[0]^=1;
+            CHECK(!wifi_tx_complete(&tx,WIFI_EVENT_ROLLBACK_SUCCESS,wrong,tx.generation,tx.ticket,++m.now));
+            CHECK(!wifi_tx_complete(&tx,WIFI_EVENT_ROLLBACK_SUCCESS,tx.id,tx.generation+1,tx.ticket,++m.now));
+            CHECK(!wifi_tx_complete(&tx,WIFI_EVENT_ROLLBACK_SUCCESS,tx.id,tx.generation,tx.ticket+1,++m.now));
+            CHECK(wifi_tx_rollback_ready(&tx));
+            before=m.reads;
+            CHECK(wifi_tx_complete(&tx,WIFI_EVENT_ROLLBACK_SUCCESS,tx.id,tx.generation,tx.ticket,++m.now));
+            CHECK(m.reads==before && tx.state==WIFI_TX_CANCELLED);
+        }
+        CHECK(!pthread_cond_destroy(&gate.cond)); CHECK(!pthread_mutex_destroy(&gate.mutex));
+    }
+    puts("rollback worker overlap, identity and restart fence: PASS");
+}
+static void sealed_restart_publication(void)
+{
+    mock_t m={0}; wifi_storage_t storage; wifi_recovery_t c={0}; wifi_tx_t tx;
+    seed(&m,0,1,1); setup(&m,&storage,&c);
+    CHECK(wifi_tx_init(&tx,wifi_recovery_interface(&c)) && wifi_recovery_seal_boot(&c));
+    unsigned before=m.reads; wifi_config_t cfg={0}; uint32_t gen=0;
+    wifi_store_t store=wifi_recovery_interface(&c);
+    CHECK(!store.load(store.ctx,&cfg,&gen));
+    CHECK(!store.restore(store.ctx,&tx.previous,tx.generation));
+    store.clear(store.ctx); CHECK(store.cancel_commit(store.ctx)==WIFI_CANCEL_ABORTED);
+    CHECK(m.reads==before);
+    wifi_recovery_request_restart(&c); wifi_recovery_poll(&c);
+    wifi_storage_job_t scan; CHECK(wifi_recovery_job(&c,&scan) && scan.kind==WIFI_WORK_RESTART_SCAN);
+    CHECK(wifi_recovery_worker_run(&c,&scan)); wifi_recovery_poll(&c);
+    CHECK(c.boot_ready && c.worker_verified_valid && c.epoch==12);
+    before=m.reads;
+    CHECK(wifi_tx_event(&tx,WIFI_EVENT_REBOOT,0));
+    CHECK(m.reads==before && tx.generation==1 && !c.worker_verified_valid && zero(&c.worker_verified,sizeof(c.worker_verified)));
+    puts("sealed owner restart consumes worker-verified record without I/O: PASS");
+}
+static void rollback_verification_failure(void)
+{
+    mock_t m={0}; wifi_storage_t storage; wifi_recovery_t c={0}; wifi_tx_t tx;
+    seed(&m,0,1,1); setup(&m,&storage,&c);
+    CHECK(wifi_tx_init(&tx,wifi_recovery_interface(&c)) && wifi_recovery_seal_boot(&c));
+    wifi_request_t request={0}; request.op=3; request.id[0]=8; request.config=config(9);
+    CHECK(wifi_recovery_start_result(&c,&tx,&request,true)==WIFI_START_ACCEPTED);
+    CHECK(wifi_tx_event(&tx,WIFI_EVENT_CANCEL,++m.now));
+    m.disk[0][0]^=1; run_next(&c);
+    CHECK(c.state==WIFI_REC_RESTART_REQUIRED && !wifi_tx_rollback_ready(&tx));
+    CHECK(tx.state==WIFI_TX_ROLLBACK && !wifi_tx_complete(&tx,WIFI_EVENT_ROLLBACK_SUCCESS,tx.id,tx.generation,tx.ticket,++m.now));
+    CHECK(wifi_recovery_start_result(&c,&tx,&request,true)==WIFI_START_BUSY);
+    CHECK(zero(&c.worker_restore,sizeof(c.worker_restore)) && !m.writes);
+    puts("failed rollback verification retains exclusion: PASS");
+}
 static void mismatched_restart_fence(void)
 {
     for(unsigned owner_first=0;owner_first<2;owner_first++) for(unsigned field=0;field<5;field++) {
@@ -447,11 +543,34 @@ static void normal_completion(void)
     wifi_storage_completion_t result; CHECK(wifi_recovery_completion(&c,&result));
     wrong=old; wrong.ticket++; wifi_storage_completion_t stale={wrong,WIFI_CANCEL_DURABLE};
     CHECK(!wifi_recovery_deliver(&c,&tx,&stale));
+    CHECK(c.worker_verified_valid && c.worker_verified_generation==1);
+    unsigned reads_before_delivery=m.reads;
     CHECK(wifi_recovery_deliver(&c,&tx,&result));
+    CHECK(m.reads==reads_before_delivery);
+    CHECK(!c.worker_verified_valid && zero(&c.worker_verified,sizeof(c.worker_verified)));
     CHECK(tx.state==WIFI_TX_COMMITTED && zero(&tx.candidate,sizeof(tx.candidate)));
     CHECK(zero(&s.candidate,sizeof(s.candidate)));
     CHECK(!wifi_recovery_deliver(&c,&tx,&result));
+    wifi_config_t reread={0}; uint32_t reread_generation=0;
+    wifi_store_t store=wifi_recovery_interface(&c);
+    CHECK(store.load(store.ctx,&reread,&reread_generation) && reread_generation==1);
+    wifi_zero(&reread,sizeof(reread));
     puts("normal verified completion, copied identity and exactly-once delivery: PASS");
+}
+static void worker_publication_reload_failure(void)
+{
+    mock_t m={0}; wifi_storage_t s; wifi_recovery_t c={0}; wifi_tx_t tx;
+    setup(&m,&s,&c); begin_tx(&m,&c,&tx);
+    /* Execute performs one readback and a two-slot scan; fail the separate
+     * publication reload after those independently verified operations. */
+    m.fail_reads_after=m.reads+3;
+    run_next(&c);
+    CHECK(c.state==WIFI_REC_RESTART_REQUIRED);
+    CHECK(!c.worker_verified_valid && zero(&c.worker_verified,sizeof(c.worker_verified)));
+    CHECK(tx.state==WIFI_TX_COMMITTING);
+    wifi_storage_completion_t result; CHECK(!wifi_recovery_completion(&c,&result));
+    CHECK(m.writes==1);
+    puts("worker publication reload failure fences transaction: PASS");
 }
 static void ownership_and_pre_gate(void)
 {
@@ -461,9 +580,30 @@ static void ownership_and_pre_gate(void)
     CHECK(wifi_tx_init(&tx,wifi_recovery_interface(&c)));
     wifi_request_t r={0}; r.op=3; r.id[0]=1; r.config=config(9);
     CHECK(wifi_tx_start(&tx,&r,true,0));
+    unsigned before=m.reads;
     CHECK(wifi_tx_event(&tx,WIFI_EVENT_CANCEL,1));
     CHECK(tx.state==WIFI_TX_ROLLBACK && zero(&tx.candidate,sizeof(tx.candidate)) && !m.writes);
+    CHECK(m.reads==before && !wifi_tx_rollback_ready(&tx));
+    CHECK(!wifi_tx_complete(&tx,WIFI_EVENT_ROLLBACK_SUCCESS,tx.id,0,tx.ticket,2));
+    wifi_storage_job_t verify; CHECK(wifi_recovery_job(&c,&verify));
+    CHECK(verify.kind==WIFI_WORK_VERIFY_RESTORE && verify.ticket==tx.ticket &&
+          verify.generation==tx.generation && !memcmp(verify.id,tx.id,16));
+    for(unsigned field=0;field<5;field++) {
+        wifi_storage_job_t stale=verify;
+        switch(field) {
+        case 0: stale.epoch++; break;
+        case 1: stale.id[0]^=1; break;
+        case 2: stale.generation++; break;
+        case 3: stale.ticket++; break;
+        default: stale.kind=WIFI_WORK_RECOVER; break;
+        }
+        CHECK(!wifi_recovery_worker_run(&c,&stale) && m.reads==before);
+    }
+    run_next(&c); CHECK(m.reads>before && wifi_tx_rollback_ready(&tx));
+    CHECK(zero(&c.worker_restore,sizeof(c.worker_restore)));
+    before=m.reads;
     CHECK(wifi_tx_complete(&tx,WIFI_EVENT_ROLLBACK_SUCCESS,tx.id,0,tx.ticket,2));
+    CHECK(m.reads==before && !wifi_tx_rollback_ready(&tx));
     r.id[0]=2; CHECK(wifi_tx_start(&tx,&r,true,3));
     /* Restart failure before a promotion also needs an owner-side secret
      * retirement path; no storage operation identity exists yet. */
@@ -514,10 +654,11 @@ int main(void)
 {
     queued_cancel(); recovery_matrix(); bounded_recovery(); deadlines();
     queued_restart_and_epoch(); running_restart(); uncertainty_and_actual_boot();
-    boot_selection_and_failures(); normal_completion(); ownership_and_pre_gate();
+    boot_selection_and_failures(); normal_completion(); worker_publication_reload_failure(); ownership_and_pre_gate();
     unknown_transaction_and_mismatch();
     idle_restart_admission();
     mismatched_restart_fence();
+    rollback_worker_boundaries(); rollback_verification_failure(); sealed_restart_publication();
     printf("HOST_RECOVERY_SIMULATION: %u checks passed\n",checks);
     return 0;
 }

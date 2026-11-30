@@ -166,7 +166,7 @@ bool wifi_storage_init(wifi_storage_t *s, wifi_store_io_t io)
 }
 wifi_store_t wifi_storage_interface(wifi_storage_t *s)
 {
-    wifi_store_t iface={s,load,stage,cancel,restore,clear,restart}; return iface;
+    wifi_store_t iface={s,load,stage,cancel,restore,clear,restart,NULL,NULL}; return iface;
 }
 wifi_cancel_result_t wifi_storage_execute(wifi_storage_t *s, const uint8_t id[16], uint32_t g, uint64_t ticket)
 {

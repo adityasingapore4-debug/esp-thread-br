@@ -5,6 +5,9 @@
 static unsigned opens, closes, writes, commits;
 static esp_err_t open_error, read_error, write_error, commit_error;
 static size_t blob_size=28, available=100;
+#ifdef WIFI_NVS_DISPOSABLE_HARDWARE_QUALIFICATION
+static uint8_t read_blob[WIFI_STORE_RECORD_MAX];
+#endif
 static nvs_open_mode_t mode;
 esp_err_t nvs_open_from_partition(const char *p, const char *ns, nvs_open_mode_t m, nvs_handle_t *h)
 {
@@ -16,7 +19,13 @@ esp_err_t nvs_get_blob(nvs_handle_t h, const char *key, void *p, size_t *n)
 {
     assert(h==1 && (!strcmp(key,"slot_a") || !strcmp(key,"slot_b")));
     if(read_error) return read_error;
-    if(p) { assert(*n>=blob_size); memset(p,0,blob_size); }
+    if(p) { assert(*n>=blob_size);
+#ifdef WIFI_NVS_DISPOSABLE_HARDWARE_QUALIFICATION
+        memcpy(p,read_blob,blob_size);
+#else
+        memset(p,0,blob_size);
+#endif
+    }
     *n=blob_size; return ESP_OK;
 }
 esp_err_t nvs_set_blob(nvs_handle_t h, const char *key, const void *p, size_t n)
@@ -42,7 +51,25 @@ int main(int argc, char **argv)
     assert(io.read(io.ctx,1,bytes,sizeof(bytes),&n)==WIFI_IO_MISSING);
     read_error=99; assert(io.read(io.ctx,1,bytes,sizeof(bytes),&n)==WIFI_IO_ERROR);
     read_error=0;
-#ifdef WIFI_NVS_ISOLATED_SYNTHETIC_TEST
+#if defined(WIFI_NVS_ISOLATED_SYNTHETIC_TEST) || defined(WIFI_NVS_DISPOSABLE_HARDWARE_QUALIFICATION)
+#ifdef WIFI_NVS_DISPOSABLE_HARDWARE_QUALIFICATION
+    assert(!io.write(io.ctx,0,bytes,28) && !writes);
+    wifi_config_t fixture={.mode=1,.ssid_len=4,.secret_len=8};
+    memcpy(fixture.ssid,"TEST",4); memcpy(fixture.secret,"syntheti",8);
+    assert(wifi_record_encode(&fixture,1,bytes,sizeof(bytes),&n) && n==28);
+    memcpy(fixture.ssid,"REAL",4);
+    assert(wifi_record_encode(&fixture,1,bytes,sizeof(bytes),&n));
+    assert(!io.write(io.ctx,0,bytes,n) && !writes);
+    memcpy(read_blob,bytes,n);
+    assert(io.read(io.ctx,0,bytes,sizeof(bytes),&n)==WIFI_IO_ERROR && !n);
+    memset(read_blob,0,sizeof(read_blob));
+    memcpy(fixture.ssid,"TEST",4); memcpy(fixture.secret,"synthetj",8);
+    assert(wifi_record_encode(&fixture,1,bytes,sizeof(bytes),&n));
+    assert(!io.write(io.ctx,0,bytes,n) && !writes);
+    memcpy(fixture.secret,"syntheti",8);
+    assert(wifi_record_encode(&fixture,1,bytes,sizeof(bytes),&n));
+    wifi_zero(&fixture,sizeof(fixture));
+#endif
     available=0; assert(!io.write(io.ctx,0,bytes,28) && !writes);
     wifi_nvs_adapter_t existing;
     wifi_store_io_t other=wifi_nvs_boundary(&existing); assert(other.reopen(other.ctx));
@@ -63,7 +90,7 @@ int main(int argc, char **argv)
     unsigned before=writes; assert(!io.write(io.ctx,0,bytes,28) && writes==before);
     assert(!io.commit(io.ctx));
     assert(io.read(io.ctx,0,bytes,sizeof(bytes),&n)==WIFI_IO_ERROR);
-    puts("HOST_MOCK_VALIDATION: synthetic NVS adapter and process-lifetime uncertainty latch PASS");
+    puts("HOST_MOCK_VALIDATION: enabled NVS adapter and process-lifetime uncertainty latch PASS");
 #else
     (void)argc; (void)argv;
     assert(!io.write(io.ctx,0,bytes,28)); assert(!io.commit(io.ctx));

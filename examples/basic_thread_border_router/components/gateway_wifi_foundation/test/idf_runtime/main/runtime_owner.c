@@ -105,8 +105,8 @@ static bool selftest(void) {
     puts("ADR091_RUNTIME_SELFTEST: status scan queue PASS");
     if(!synthetic_candidate(1) || !validate_candidate() || !event(EV_PROMOTE) || !run_worker() || owner->tx.state!=WIFI_TX_COMMITTED || owner->tx.generation!=1) return false;
     puts("ADR091_RUNTIME_SELFTEST: validation commit PASS");
-    if(!synthetic_candidate(2) || !event(EV_CANCEL) || owner->tx.state!=WIFI_TX_ROLLBACK || !event(EV_ROLLBACK_DONE) || owner->tx.state!=WIFI_TX_CANCELLED || owner->tx.generation!=1) return false;
-    if(!synthetic_candidate(3) || !event(EV_LINK_LOST) || !event(EV_ROLLBACK_DONE) || owner->tx.state!=WIFI_TX_FAILED || owner->tx.generation!=1) return false;
+    if(!synthetic_candidate(2) || !event(EV_CANCEL) || owner->tx.state!=WIFI_TX_ROLLBACK || !run_worker() || !wifi_tx_rollback_ready(&owner->tx) || !event(EV_ROLLBACK_DONE) || owner->tx.state!=WIFI_TX_CANCELLED || owner->tx.generation!=1) return false;
+    if(!synthetic_candidate(3) || !event(EV_LINK_LOST) || !run_worker() || !wifi_tx_rollback_ready(&owner->tx) || !event(EV_ROLLBACK_DONE) || owner->tx.state!=WIFI_TX_FAILED || owner->tx.generation!=1) return false;
     puts("ADR091_RUNTIME_SELFTEST: cancellation rollback PASS");
     if(!synthetic_candidate(4) || !validate_candidate() || !event(EV_PROMOTE)) return false;
     owner->disk.fail_commit=true; owner->disk.fail_reopen=true;

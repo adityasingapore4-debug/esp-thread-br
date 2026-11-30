@@ -3,8 +3,9 @@
 #include <string.h>
 static bool active(wifi_tx_state_t s) { return s==WIFI_TX_CONNECTING || s==WIFI_TX_VALIDATING_IP || s==WIFI_TX_STABILITY || s==WIFI_TX_VALIDATED || s==WIFI_TX_COMMITTING || s==WIFI_TX_ROLLBACK; }
 static void clear_candidate(wifi_tx_t *t) { wifi_zero(&t->candidate,sizeof(t->candidate)); t->store.clear(t->store.ctx); }
-static void rollback(wifi_tx_t *t, uint8_t reason) { t->reason=reason; t->state=WIFI_TX_ROLLBACK; clear_candidate(t); if(!t->store.restore(t->store.ctx,&t->previous,t->generation)) { t->reason=7; t->state=WIFI_TX_FAILED; } }
-bool wifi_tx_init(wifi_tx_t *t,wifi_store_t s) { if(!t || !s.load || !s.stage || !s.cancel_commit || !s.restore || !s.clear || !s.restart) return false; memset(t,0,sizeof(*t)); t->store=s; t->previous_loaded=s.load(s.ctx,&t->previous,&t->generation); if(!t->previous_loaded) { wifi_zero(&t->previous,sizeof(t->previous)); return false; } return true; }
+static void rollback(wifi_tx_t *t, uint8_t reason) { t->reason=reason; t->state=WIFI_TX_ROLLBACK; clear_candidate(t); bool ok=t->store.restore_async ? t->store.restore_async(t->store.ctx,&t->previous,t->generation,t->id,t->ticket) : t->store.restore(t->store.ctx,&t->previous,t->generation); if(!ok) { t->reason=7; if(t->store.restore_async) t->boundary_unresolved=true; else t->state=WIFI_TX_FAILED; } }
+bool wifi_tx_rollback_ready(const wifi_tx_t *t) { return t && t->state==WIFI_TX_ROLLBACK && (!t->store.restore_async || (t->store.restore_checked && t->store.restore_checked(t->store.ctx,t->id,t->generation,t->ticket,false))); }
+bool wifi_tx_init(wifi_tx_t *t,wifi_store_t s) { if(!t || !s.load || !s.stage || !s.cancel_commit || !s.restore || !s.clear || !s.restart || (!!s.restore_async != !!s.restore_checked)) return false; memset(t,0,sizeof(*t)); t->store=s; t->previous_loaded=s.load(s.ctx,&t->previous,&t->generation); if(!t->previous_loaded) { wifi_zero(&t->previous,sizeof(t->previous)); return false; } return true; }
 wifi_start_result_t wifi_tx_start_result(wifi_tx_t *t,const wifi_request_t *r,bool authorized,uint64_t now) {
  if(!t || !r) return WIFI_START_INVALID;
  if(!authorized) return WIFI_START_UNAUTHORIZED;
@@ -70,6 +71,10 @@ bool wifi_tx_event(wifi_tx_t *t, wifi_event_t e, uint64_t now) {
 bool wifi_tx_complete(wifi_tx_t *t, wifi_event_t e, const uint8_t id[16], uint32_t prior_generation, uint64_t ticket, uint64_t now) {
  if(!t || !id || memcmp(t->id,id,16)!=0 || t->generation!=prior_generation || t->ticket!=ticket) return false;
  if(e!=WIFI_EVENT_COMMIT_SUCCESS && e!=WIFI_EVENT_COMMIT_FAILED && e!=WIFI_EVENT_ROLLBACK_SUCCESS && e!=WIFI_EVENT_ROLLBACK_FAILED) return false;
+ if((e==WIFI_EVENT_ROLLBACK_SUCCESS || e==WIFI_EVENT_ROLLBACK_FAILED) &&
+    (t->state!=WIFI_TX_ROLLBACK || now<t->last_ms)) return false;
+ if((e==WIFI_EVENT_ROLLBACK_SUCCESS || e==WIFI_EVENT_ROLLBACK_FAILED) && t->store.restore_async &&
+    (!t->store.restore_checked || !t->store.restore_checked(t->store.ctx,id,prior_generation,ticket,true))) return false;
  return event(t,e,now);
 }
 
