@@ -1,3 +1,4 @@
+#include "ble_stack_diagnostics.h"
 #include "wifi_ble_runtime.h"
 #include "wifi_command_qualification.h"
 #include "ble_wifi_qualification.h"
@@ -80,6 +81,7 @@ static bool fixture_payload(const control_frame_parsed_t *f)
 static bool ingress(uint16_t conn,uint8_t *frame,uint16_t len,void *arg)
 {
     runtime_t *r = arg;
+    BLE_STACK_DIAG("gateway_ingress", "nimble_host");
     control_frame_parsed_t parsed;
     if (!control_frame_parse(frame,len,&parsed) || !fixture_payload(&parsed)) return false;
     /* Transport admission, before any ticket capture or Admin consumption.
@@ -101,6 +103,7 @@ static void poll_reply(void *arg)
     runtime_t *r = arg;
     wifi_qualification_reply_t reply;
     if (xQueueReceive(r->replies,&reply,0u) != pdTRUE) return;
+    BLE_STACK_DIAG("gateway_reply", "nimble_host");
     /* A zero ticket is a completion whose canonical construction already
      * retired its affinity. Even this disposition returns its credit.
      * All physical submit/discard work stays on the host. */
@@ -163,10 +166,13 @@ static void owner_task(void *arg)
     runtime_t *r = arg;
     TickType_t period = pdMS_TO_TICKS(10u);
     if (!period) period = 1u;
+    BLE_STACK_DIAG("gateway_owner_start", "gateway_owner");
     for (;;) {
         synthetic_radio(r);
         wifi_qualification_reply_t reply;
         wifi_owner_step_t step = wifi_qualification_step(&r->owner,&reply);
+        if (step != WIFI_OWNER_STEP_IDLE && step != WIFI_OWNER_STEP_BLOCKED)
+            BLE_STACK_DIAG("gateway_owner_step", "gateway_owner");
         publish_reply(r,step,&reply);
         synthetic_scan(r);
         /* RAM-only synchronous work on this owner; physical NVS/radio
