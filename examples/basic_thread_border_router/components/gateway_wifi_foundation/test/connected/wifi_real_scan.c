@@ -24,7 +24,7 @@ static QueueHandle_t s_jobs, s_results;
 static portMUX_TYPE s_station_gate=portMUX_INITIALIZER_UNLOCKED;
 static real_station_config_t s_station_config;
 static real_station_status_t s_station_status;
-static bool s_station_busy, s_station_stop;
+static bool s_station_busy, s_station_stop, s_radio_fenced;
 static esp_netif_t *s_sta;
 #if !LWIP_NETIF_EXT_STATUS_CALLBACK
 #error "ADR-091 requires lwIP extended netif callbacks"
@@ -126,115 +126,159 @@ static esp_err_t observation_begin(void *arg)
     portEXIT_CRITICAL(&s_station_gate);
     return start->armed ? ESP_OK : ESP_FAIL;
 }
-/* Only this worker touches the SDK radio. Shared status contains no secrets. */
-static void station_worker(void)
+/* Only the radio worker touches the SDK radio. Station work advances once per
+ * queue turn; no station attempt holds the worker in an observation loop. */
+typedef enum { STATION_IDLE, STATION_OBSERVE, STATION_DISCONNECT } station_phase_t;
+typedef struct {
+    station_phase_t phase;
+    real_station_config_t candidate;
+    bool configured, failed, cleanup_ok, observer_registered;
+    bool disconnect_registered, window_started, window_reported;
+    uint64_t window_us, disconnect_deadline, started_us;
+    esp_event_handler_instance_t disconnect_handler;
+} station_worker_t;
+static station_worker_t s_worker;
+
+static void station_finish(void)
 {
-    static real_station_config_t candidate;
-    static wifi_config_t cfg, old;
-    wifi_ap_record_t ap={0}; esp_netif_ip_info_t ip={0};
-    live_netif_t live={0}; bool configured=false, failed=false, cleanup=true;
-    bool observer_registered=false, disconnect_registered=false, window_started=false, window_reported=false;
-    uint64_t window_us=0;
-    esp_event_handler_instance_t disconnect_handler=NULL;
-    portENTER_CRITICAL(&s_station_gate);
-    candidate=s_station_config; wipe(&s_station_config,sizeof(s_station_config));
-    portEXIT_CRITICAL(&s_station_gate);
-    ESP_LOGI(TAG,"station phase=baseline");
-    if (esp_wifi_get_config(WIFI_IF_STA,&old)!=ESP_OK ||
-        esp_wifi_sta_get_ap_info(&ap)!=ESP_ERR_WIFI_NOT_CONNECT ||
-        esp_netif_tcpip_exec(read_live_netif,&live)!=ESP_OK || live.up || live.link || live.bound || live.has_ip) {
-        failed=true; cleanup=false; goto cleanup;
-    }
-    for (size_t i=0;i<sizeof(old.sta.ssid);i++) if(old.sta.ssid[i]) { failed=true; cleanup=false; goto cleanup; }
-    for (size_t i=0;i<sizeof(old.sta.password);i++) if(old.sta.password[i]) { failed=true; cleanup=false; goto cleanup; }
-    if (esp_netif_tcpip_exec(observation_register,NULL)!=ESP_OK) { failed=true; goto cleanup; }
-    observer_registered=true;
-    if (esp_event_handler_instance_register(WIFI_EVENT,WIFI_EVENT_STA_DISCONNECTED,
-            observation_disconnect,NULL,&disconnect_handler)!=ESP_OK) { failed=true; goto cleanup; }
-    disconnect_registered=true;
-    memcpy(cfg.sta.ssid,candidate.ssid,candidate.ssid_len);
-    memcpy(cfg.sta.password,candidate.secret,candidate.secret_len);
-    cfg.sta.threshold.authmode=candidate.mode==1 ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_WPA3_PSK;
-    cfg.sta.pmf_cfg.capable=true; cfg.sta.pmf_cfg.required=candidate.mode==2;
-    cfg.sta.failure_retry_cnt=0; configured=true;
-    bool stopped;
-    portENTER_CRITICAL(&s_station_gate); stopped=s_station_stop; portEXIT_CRITICAL(&s_station_gate);
-    if(stopped) goto cleanup;
-    if (esp_wifi_set_config(WIFI_IF_STA,&cfg)!=ESP_OK) { failed=true; goto cleanup; }
-    wipe(&cfg,sizeof(cfg)); wipe(candidate.secret,sizeof(candidate.secret));
-    portENTER_CRITICAL(&s_station_gate); stopped=s_station_stop; portEXIT_CRITICAL(&s_station_gate);
-    if(stopped) goto cleanup;
-    if (esp_wifi_connect()!=ESP_OK) { failed=true; goto cleanup; }
-    ESP_LOGI(TAG,"station connection started"); BLE_STACK_DIAG("station_start","wifi_scan");
-    for (;;) {
-        bool stop; portENTER_CRITICAL(&s_station_gate); stop=s_station_stop; portEXIT_CRITICAL(&s_station_gate);
-        if(stop) break;
-        uint64_t disconnect_before;
-        portENTER_CRITICAL(&s_station_gate); disconnect_before=s_disconnect_sequence; portEXIT_CRITICAL(&s_station_gate);
-        bool associated=esp_wifi_sta_get_ap_info(&ap)==ESP_OK &&
-            !memcmp(ap.ssid,candidate.ssid,candidate.ssid_len) &&
-            (candidate.ssid_len==32 || !ap.ssid[candidate.ssid_len]) &&
-            ((candidate.mode==1 && (ap.authmode==WIFI_AUTH_WPA2_PSK || ap.authmode==WIFI_AUTH_WPA2_WPA3_PSK)) ||
-             (candidate.mode==2 && (ap.authmode==WIFI_AUTH_WPA3_PSK || ap.authmode==WIFI_AUTH_WPA2_WPA3_PSK)));
-        memset(&live,0,sizeof(live));
-        bool ready=associated && esp_netif_tcpip_exec(read_live_netif,&live)==ESP_OK &&
-                   live.up && live.link && live.bound && live.usable;
-        if (ready && !window_started) {
-            observation_start_t start={.before=disconnect_before};
-            if (esp_netif_tcpip_exec(observation_begin,&start)==ESP_OK && start.armed) {
-                window_us=(uint64_t)esp_timer_get_time();
-                window_started=true;
-                ESP_LOGI(TAG,"station observation window started");
-            }
-        }
-        portENTER_CRITICAL(&s_station_gate);
-        bool invalid=s_observer_invalid;
-        bool was_assoc=s_station_status.associated, was_ip=s_station_status.ip_ready;
-        if (associated) s_station_status.associated=true;
-        if (ready) s_station_status.ip_ready=true;
-        if (invalid || (was_assoc && !associated) || (was_ip && !ready)) s_station_status.failed=true;
-        portEXIT_CRITICAL(&s_station_gate);
-        if (associated && !was_assoc) ESP_LOGI(TAG,"station associated AP matched");
-        if (ready && !was_ip) { ESP_LOGI(TAG,"station DHCP bound; usable IPv4 observed"); BLE_STACK_DIAG("station_ip","wifi_scan"); }
-        if (invalid || (was_assoc && !associated) || (was_ip && !ready)) {
-            ESP_LOGW(TAG,"station observation invalidated"); failed=true; break;
-        }
-        if (window_started && !window_reported && (uint64_t)esp_timer_get_time()-window_us>=5000000u) {
-            /* Diagnostic only. This is never owner validation or permission to
-             * promote; delayed driver events remain an unresolved boundary. */
-            ESP_LOGI(TAG,"station observation window completed; promotion remains disabled");
-            window_reported=true;
-        }
-        vTaskDelay(pdMS_TO_TICKS(250));
-    }
-cleanup:
-    ESP_LOGI(TAG,"station cleanup started");
-    portENTER_CRITICAL(&s_station_gate); s_observer_armed=false; portEXIT_CRITICAL(&s_station_gate);
-    if (disconnect_registered && esp_event_handler_instance_unregister(WIFI_EVENT,WIFI_EVENT_STA_DISCONNECTED,disconnect_handler)!=ESP_OK) cleanup=false;
-    if (observer_registered && esp_netif_tcpip_exec(observation_remove,NULL)!=ESP_OK) cleanup=false;
-    wipe(&candidate,sizeof(candidate)); wipe(&cfg,sizeof(cfg)); wipe(&old,sizeof(old));
-    if (configured) {
-        esp_err_t e=esp_wifi_disconnect();
-        if(e!=ESP_OK && e!=ESP_ERR_WIFI_NOT_CONNECT) cleanup=false;
-        uint64_t deadline=(uint64_t)esp_timer_get_time()+5000000u;
-        while ((uint64_t)esp_timer_get_time()<deadline && esp_wifi_sta_get_ap_info(&ap)==ESP_OK) vTaskDelay(pdMS_TO_TICKS(100));
-        if(esp_wifi_sta_get_ap_info(&ap)!=ESP_ERR_WIFI_NOT_CONNECT) cleanup=false;
-        e=esp_netif_dhcpc_stop(s_sta);
-        if(e!=ESP_OK && e!=ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED) cleanup=false;
-        memset(&ip,0,sizeof(ip)); if(esp_netif_set_ip_info(s_sta,&ip)!=ESP_OK) cleanup=false;
-        memset(&cfg,0,sizeof(cfg)); if(esp_wifi_set_config(WIFI_IF_STA,&cfg)!=ESP_OK) cleanup=false;
+    station_worker_t *w=&s_worker;
+    wifi_config_t cfg={0};
+    wifi_ap_record_t ap={0};
+    esp_netif_ip_info_t ip={0};
+    live_netif_t live={0};
+    if (w->configured) {
+        if (esp_wifi_sta_get_ap_info(&ap)!=ESP_ERR_WIFI_NOT_CONNECT) w->cleanup_ok=false;
+        esp_err_t e=esp_netif_dhcpc_stop(s_sta);
+        if(e!=ESP_OK && e!=ESP_ERR_ESP_NETIF_DHCP_ALREADY_STOPPED) w->cleanup_ok=false;
+        if(esp_netif_set_ip_info(s_sta,&ip)!=ESP_OK) w->cleanup_ok=false;
+        if(esp_wifi_set_config(WIFI_IF_STA,&cfg)!=ESP_OK) w->cleanup_ok=false;
         wipe(&cfg,sizeof(cfg));
-        memset(&live,0,sizeof(live));
-        if(esp_netif_tcpip_exec(read_live_netif,&live)!=ESP_OK || live.link || live.bound || live.has_ip) cleanup=false;
+        if(esp_netif_tcpip_exec(read_live_netif,&live)!=ESP_OK || live.link || live.bound || live.has_ip) w->cleanup_ok=false;
         e=esp_netif_dhcpc_start(s_sta);
-        if(e!=ESP_OK && e!=ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED) cleanup=false;
+        if(e!=ESP_OK && e!=ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED) w->cleanup_ok=false;
     }
     portENTER_CRITICAL(&s_station_gate);
-    s_station_status.failed |= failed; s_station_status.cleanup_ok=cleanup;
+    s_station_status.failed |= w->failed;
+    s_station_status.cleanup_ok=w->cleanup_ok;
     s_station_status.finished=true;
     portEXIT_CRITICAL(&s_station_gate);
-    ESP_LOGI(TAG,"station cleanup %s",cleanup?"complete":"unresolved; restart required");
-    BLE_STACK_DIAG("station_cleanup","wifi_scan");
+    ESP_LOGI(TAG,"station cleanup %s",w->cleanup_ok?"complete":"unresolved; restart required");
+    wipe(w,sizeof(*w));
+}
+static void station_cleanup(void)
+{
+    station_worker_t *w=&s_worker;
+    portENTER_CRITICAL(&s_station_gate); s_observer_armed=false; portEXIT_CRITICAL(&s_station_gate);
+    if(w->disconnect_registered && esp_event_handler_instance_unregister(WIFI_EVENT,WIFI_EVENT_STA_DISCONNECTED,w->disconnect_handler)!=ESP_OK) w->cleanup_ok=false;
+    if(w->observer_registered && esp_netif_tcpip_exec(observation_remove,NULL)!=ESP_OK) w->cleanup_ok=false;
+    w->disconnect_registered=false; w->observer_registered=false;
+    wipe(&w->candidate,sizeof(w->candidate));
+    if(!w->configured) { station_finish(); return; }
+    esp_err_t e=esp_wifi_disconnect();
+    if(e!=ESP_OK && e!=ESP_ERR_WIFI_NOT_CONNECT) w->cleanup_ok=false;
+    w->disconnect_deadline=(uint64_t)esp_timer_get_time()+5000000u;
+    w->phase=STATION_DISCONNECT;
+}
+static void station_start(void)
+{
+    station_worker_t *w=&s_worker;
+    static wifi_config_t cfg, old;
+    wipe(&cfg,sizeof(cfg)); wipe(&old,sizeof(old));
+    wifi_ap_record_t ap={0};
+    live_netif_t live={0};
+    w->cleanup_ok=true;
+    portENTER_CRITICAL(&s_station_gate);
+    w->candidate=s_station_config; wipe(&s_station_config,sizeof(s_station_config));
+    bool stop=s_station_stop;
+    portEXIT_CRITICAL(&s_station_gate);
+    if(stop) { station_cleanup(); return; }
+    if(esp_wifi_get_config(WIFI_IF_STA,&old)!=ESP_OK ||
+       esp_wifi_sta_get_ap_info(&ap)!=ESP_ERR_WIFI_NOT_CONNECT ||
+       esp_netif_tcpip_exec(read_live_netif,&live)!=ESP_OK || live.up || live.link || live.bound || live.has_ip) {
+        w->failed=true; w->cleanup_ok=false; goto failed;
+    }
+    for(size_t i=0;i<sizeof(old.sta.ssid);i++) if(old.sta.ssid[i]) { w->failed=true; w->cleanup_ok=false; goto failed; }
+    for(size_t i=0;i<sizeof(old.sta.password);i++) if(old.sta.password[i]) { w->failed=true; w->cleanup_ok=false; goto failed; }
+    if(esp_netif_tcpip_exec(observation_register,NULL)!=ESP_OK) { w->failed=true; goto failed; }
+    w->observer_registered=true;
+    if(esp_event_handler_instance_register(WIFI_EVENT,WIFI_EVENT_STA_DISCONNECTED,observation_disconnect,NULL,&w->disconnect_handler)!=ESP_OK) { w->failed=true; goto failed; }
+    w->disconnect_registered=true;
+    memcpy(cfg.sta.ssid,w->candidate.ssid,w->candidate.ssid_len);
+    memcpy(cfg.sta.password,w->candidate.secret,w->candidate.secret_len);
+    cfg.sta.threshold.authmode=w->candidate.mode==1?WIFI_AUTH_WPA2_PSK:WIFI_AUTH_WPA3_PSK;
+    cfg.sta.pmf_cfg.capable=true; cfg.sta.pmf_cfg.required=w->candidate.mode==2;
+    cfg.sta.failure_retry_cnt=0; w->configured=true;
+    portENTER_CRITICAL(&s_station_gate); stop=s_station_stop; portEXIT_CRITICAL(&s_station_gate);
+    if(stop) goto failed;
+    if(esp_wifi_set_config(WIFI_IF_STA,&cfg)!=ESP_OK) { w->failed=true; goto failed; }
+    wipe(&cfg,sizeof(cfg)); wipe(w->candidate.secret,sizeof(w->candidate.secret));
+    portENTER_CRITICAL(&s_station_gate); stop=s_station_stop; portEXIT_CRITICAL(&s_station_gate);
+    if(stop) goto failed;
+    if(esp_wifi_connect()!=ESP_OK) { w->failed=true; goto failed; }
+    wipe(&old,sizeof(old));
+    w->phase=STATION_OBSERVE; w->started_us=(uint64_t)esp_timer_get_time();
+    ESP_LOGI(TAG,"station connection started");
+    return;
+failed:
+    wipe(&cfg,sizeof(cfg)); wipe(&old,sizeof(old)); station_cleanup();
+}
+static void station_step(void)
+{
+    station_worker_t *w=&s_worker;
+    if(w->phase==STATION_IDLE) return;
+    if(w->phase==STATION_DISCONNECT) {
+        wifi_ap_record_t ap={0};
+        esp_err_t e=esp_wifi_sta_get_ap_info(&ap);
+        if(e==ESP_ERR_WIFI_NOT_CONNECT || (uint64_t)esp_timer_get_time()>=w->disconnect_deadline) station_finish();
+        return;
+    }
+    portENTER_CRITICAL(&s_station_gate);
+    bool stop=s_station_stop; uint64_t disconnect_before=s_disconnect_sequence;
+    portEXIT_CRITICAL(&s_station_gate);
+    if(stop) { station_cleanup(); return; }
+    wifi_ap_record_t ap={0}; live_netif_t live={0};
+    bool associated=esp_wifi_sta_get_ap_info(&ap)==ESP_OK &&
+        !memcmp(ap.ssid,w->candidate.ssid,w->candidate.ssid_len) &&
+        (w->candidate.ssid_len==32 || !ap.ssid[w->candidate.ssid_len]) &&
+        ((w->candidate.mode==1 && (ap.authmode==WIFI_AUTH_WPA2_PSK || ap.authmode==WIFI_AUTH_WPA2_WPA3_PSK)) ||
+         (w->candidate.mode==2 && (ap.authmode==WIFI_AUTH_WPA3_PSK || ap.authmode==WIFI_AUTH_WPA2_WPA3_PSK)));
+    bool ip_ready=associated && esp_netif_tcpip_exec(read_live_netif,&live)==ESP_OK && live.up && live.link && live.bound && live.usable;
+    if(ip_ready && !w->window_started) {
+        observation_start_t start={.before=disconnect_before};
+        if(esp_netif_tcpip_exec(observation_begin,&start)==ESP_OK && start.armed) {
+            w->window_us=(uint64_t)esp_timer_get_time(); w->window_started=true;
+            ESP_LOGI(TAG,"station observation window started");
+        }
+    }
+    portENTER_CRITICAL(&s_station_gate);
+    bool invalid=s_observer_invalid; bool maintenance=s_station_status.maintenance;
+    bool was_assoc=s_station_status.associated, was_ip=s_station_status.ip_ready;
+    if(associated) s_station_status.associated=true;
+    if(ip_ready) s_station_status.ip_ready=true;
+    if(invalid || (was_assoc && !associated) || (was_ip && !ip_ready)) s_station_status.failed=true;
+    portEXIT_CRITICAL(&s_station_gate);
+    if(maintenance && !ip_ready && (uint64_t)esp_timer_get_time()-w->started_us>=15000000u) { w->failed=true; station_cleanup(); return; }
+    if(invalid || (was_assoc && !associated) || (was_ip && !ip_ready)) {
+        ESP_LOGW(TAG,"station observation invalidated"); w->failed=true; station_cleanup(); return;
+    }
+    if(w->window_started && !w->window_reported && (uint64_t)esp_timer_get_time()-w->window_us>=5000000u) {
+        ESP_LOGI(TAG,"station observation window completed; promotion remains disabled"); w->window_reported=true;
+    }
+}
+
+/* A failed SDK scan or result handoff leaves radio reuse unproven. Retire any
+ * queued secret and block all further submissions until a controlled restart. */
+static void radio_fence(void)
+{
+    portENTER_CRITICAL(&s_station_gate);
+    s_radio_fenced=true;
+    wipe(&s_station_config,sizeof(s_station_config));
+    if(s_station_busy) {
+        s_station_status.failed=true;
+        s_station_status.finished=true;
+        s_station_status.cleanup_ok=false;
+    }
+    portEXIT_CRITICAL(&s_station_gate);
 }
 
 static void scan_worker(void *unused)
@@ -244,8 +288,8 @@ static void scan_worker(void *unused)
     for (;;) {
         real_scan_result_t out={0};
         radio_job_t job;
-        if(xQueueReceive(s_jobs,&job,portMAX_DELAY)!=pdTRUE) continue;
-        if(job.station) { station_worker(); continue; }
+        if(xQueueReceive(s_jobs,&job,pdMS_TO_TICKS(250))!=pdTRUE) { station_step(); continue; }
+        if(job.station) { station_start(); continue; }
         out.token=job.scan;
         wifi_scan_config_t config={0};
         config.show_hidden=true;
@@ -260,6 +304,7 @@ static void scan_worker(void *unused)
              * owner exclusion permanently; do not invent a completion. */
             ESP_LOGE(TAG,"scan failed (%s); restart required",esp_err_to_name(err));
             (void)esp_wifi_clear_ap_list();
+            radio_fence();
             vTaskDelete(NULL);
             return;
         }
@@ -268,6 +313,7 @@ static void scan_worker(void *unused)
         if(err!=ESP_OK) {
             ESP_LOGE(TAG,"scan count failed (%s); restart required",esp_err_to_name(err));
             (void)esp_wifi_clear_ap_list();
+            radio_fence();
             vTaskDelete(NULL);
             return;
         }
@@ -277,6 +323,7 @@ static void scan_worker(void *unused)
         if(err!=ESP_OK || count>8u || count>total) {
             ESP_LOGE(TAG,"scan result cleanup or bounds failed (%s); restart required",esp_err_to_name(err));
             (void)esp_wifi_clear_ap_list();
+            radio_fence();
             vTaskDelete(NULL);
             return;
         }
@@ -293,9 +340,9 @@ static void scan_worker(void *unused)
         BLE_STACK_DIAG("scan_after","wifi_scan");
         /* One outstanding owner job; block only this worker if the owner is
          * delayed, retaining the token and all exclusion until delivery. */
-        if(xQueueSend(s_results,&out,portMAX_DELAY)!=pdTRUE) {
+        if(xQueueSend(s_results,&out,0)!=pdTRUE) {
             ESP_LOGE(TAG,"result delivery failed; restart required");
-            vTaskDelete(NULL); return;
+            radio_fence(); vTaskDelete(NULL); return;
         }
     }
 }
@@ -326,7 +373,7 @@ bool real_scan_start(void)
 bool real_scan_submit(real_scan_token_t token)
 {
     radio_job_t job={.station=false,.scan=token};
-    portENTER_CRITICAL(&s_station_gate); bool busy=s_station_busy; portEXIT_CRITICAL(&s_station_gate);
+    portENTER_CRITICAL(&s_station_gate); bool busy=s_radio_fenced || (s_station_busy && !(s_station_status.maintenance && s_station_status.ip_ready && !s_station_status.failed && !s_station_status.finished)); portEXIT_CRITICAL(&s_station_gate);
     return !busy && ready() && token.epoch && token.serial && xQueueSend(s_jobs,&job,0)==pdTRUE;
 }
 bool real_scan_receive(real_scan_result_t *out)
@@ -334,18 +381,38 @@ bool real_scan_receive(real_scan_result_t *out)
     return ready() && out && xQueueReceive(s_results,out,0)==pdTRUE;
 }
 
-bool real_station_submit(real_station_token_t token,const real_station_config_t *config)
+static bool submit_station(real_station_token_t token,const real_station_config_t *config,bool maintenance)
 {
-    if(!ready() || !config || !token.epoch || !token.ticket || !config->ssid_len || config->ssid_len>32 || config->secret_len<8 || config->secret_len>63 || (config->mode!=1 && config->mode!=2)) return false;
+    if(!ready() || !config || (!maintenance && (!token.epoch || !token.ticket)) || !config->ssid_len || config->ssid_len>32 || config->secret_len<8 || config->secret_len>63 || (config->mode!=1 && config->mode!=2)) return false;
     portENTER_CRITICAL(&s_station_gate);
-    if(s_station_busy) { portEXIT_CRITICAL(&s_station_gate); return false; }
-    s_station_busy=true; s_station_stop=false; s_observer_armed=false; s_observer_invalid=false; s_station_status=(real_station_status_t){.token=token}; s_station_config=*config;
+    if(s_station_busy || s_radio_fenced) { portEXIT_CRITICAL(&s_station_gate); return false; }
+    s_station_busy=true; s_station_stop=false; s_observer_armed=false; s_observer_invalid=false;
+    s_station_status=(real_station_status_t){.token=token,.maintenance=maintenance}; s_station_config=*config;
     portEXIT_CRITICAL(&s_station_gate);
     radio_job_t job={.station=true};
     if(xQueueSend(s_jobs,&job,0)==pdTRUE) return true;
     portENTER_CRITICAL(&s_station_gate); wipe(&s_station_config,sizeof(s_station_config)); s_station_busy=false; portEXIT_CRITICAL(&s_station_gate);
     return false;
 }
+bool real_station_submit(real_station_token_t token,const real_station_config_t *config)
+{ return submit_station(token,config,false); }
+bool real_station_submit_committed(const real_station_config_t *config)
+{ return submit_station((real_station_token_t){0},config,true); }
+void real_station_stop_committed(void)
+{
+    portENTER_CRITICAL(&s_station_gate);
+    if(s_station_busy && s_station_status.maintenance) s_station_stop=true;
+    portEXIT_CRITICAL(&s_station_gate);
+}
+bool real_station_release_committed(void)
+{
+    portENTER_CRITICAL(&s_station_gate);
+    bool ok=s_station_busy && s_station_status.maintenance && s_station_status.finished && s_station_status.cleanup_ok;
+    if(ok) { s_station_busy=false; memset(&s_station_status,0,sizeof(s_station_status)); }
+    portEXIT_CRITICAL(&s_station_gate);
+    return ok;
+}
+
 bool real_station_status(real_station_status_t *out)
 {
     if(!out) return false;
@@ -355,13 +422,13 @@ bool real_station_status(real_station_status_t *out)
 void real_station_stop(real_station_token_t token)
 {
     portENTER_CRITICAL(&s_station_gate);
-    if(s_station_busy && same_station(token,s_station_status.token)) s_station_stop=true;
+    if(s_station_busy && !s_station_status.maintenance && same_station(token,s_station_status.token)) s_station_stop=true;
     portEXIT_CRITICAL(&s_station_gate);
 }
 bool real_station_release(real_station_token_t token)
 {
     portENTER_CRITICAL(&s_station_gate);
-    bool ok=s_station_busy && same_station(token,s_station_status.token) && s_station_status.finished && s_station_status.cleanup_ok;
+    bool ok=s_station_busy && !s_station_status.maintenance && same_station(token,s_station_status.token) && s_station_status.finished && s_station_status.cleanup_ok;
     if(ok) { s_station_busy=false; memset(&s_station_status,0,sizeof(s_station_status)); }
     portEXIT_CRITICAL(&s_station_gate);
     return ok;

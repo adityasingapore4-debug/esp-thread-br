@@ -45,7 +45,9 @@ typedef struct {
     wifi_scan_entry_t scan_entries[8];
 #if CONFIG_UN_GATEWAY_DEV_WIFI_REAL_APPLY
     wifi_owner_token_t radio_token;
-    bool radio_dispatched, radio_dispatch_failed;
+    bool radio_dispatched, radio_dispatch_failed, restoring;
+    uint8_t reconnect_failures;
+    uint64_t reconnect_at;
 #endif
 #endif
     wifi_storage_t storage;
@@ -206,53 +208,110 @@ static real_station_token_t station_token(wifi_owner_token_t t)
 }
 static bool matching_token(wifi_owner_token_t a, wifi_owner_token_t b)
 { return a.epoch==b.epoch && a.ticket==b.ticket && a.prior_generation==b.prior_generation && !memcmp(a.id,b.id,16); }
-static void real_station_poll(runtime_t *r)
+static bool submit_committed(runtime_t *r)
 {
-    wifi_owner_token_t token;
-    if(!wifi_owner_active_token(&r->owner,&token)) return;
-    if(!r->radio_dispatched || !matching_token(token,r->radio_token)) {
-        if(r->tx.state==WIFI_TX_ROLLBACK) {
-            r->radio_token=token; r->radio_dispatched=true; r->radio_dispatch_failed=true;
-        } else if(r->tx.state!=WIFI_TX_CONNECTING) return;
-        else {
-        real_station_config_t config={.mode=r->tx.candidate.mode,.ssid_len=r->tx.candidate.ssid_len,.secret_len=r->tx.candidate.secret_len};
-        memcpy(config.ssid,r->tx.candidate.ssid,sizeof(config.ssid));
-        memcpy(config.secret,r->tx.candidate.secret,sizeof(config.secret));
-        r->radio_token=token; r->radio_dispatched=true;
-        r->radio_dispatch_failed=!real_station_submit(station_token(token),&config);
-        wifi_zero(&config,sizeof(config));
-        ESP_LOGI(TAG,"authorized Apply accepted; radio dispatch=%s",r->radio_dispatch_failed?"failed":"submitted");
-        }
-    }
-    real_station_status_t status={0};
-    bool have=real_station_status(&status);
-    real_station_token_t expected=station_token(token);
-    bool other=have && (status.token.epoch!=expected.epoch || status.token.ticket!=expected.ticket ||
-       status.token.prior_generation!=expected.prior_generation || memcmp(status.token.id,expected.id,16));
-    if(other) have=false;
-    wifi_event_t event;
-    if(r->tx.state==WIFI_TX_ROLLBACK) {
-        if(have && !status.finished) { real_station_stop(expected); return; }
-        if(!wifi_tx_rollback_ready(&r->tx)) return;
-        /* Restore of an existing committed network is not implemented yet.
-         * Report failure and retain radio exclusion instead of claiming success. */
-        bool ok=!other && (!have || status.cleanup_ok) && r->tx.generation==0;
-        event=ok?WIFI_EVENT_ROLLBACK_SUCCESS:WIFI_EVENT_ROLLBACK_FAILED;
-        if(wifi_owner_post_event(&r->owner,&token,event)) {
-            ESP_LOGI(TAG,"owner rollback event admitted success=%u",ok);
-            if(ok && have) (void)real_station_release(expected);
-            r->radio_dispatched=false;
+    if (!r->tx.previous_loaded || !r->tx.generation || r->tx.boundary_unresolved ||
+        r->recovery.restarting || r->recovery.restart_required ||
+        r->recovery.state==WIFI_REC_OUTCOME_UNKNOWN ||
+        r->recovery.state==WIFI_REC_RECOVERY_REQUIRED ||
+        r->recovery.state==WIFI_REC_RESTART_REQUIRED) return false;
+    real_station_config_t config={.mode=r->tx.previous.mode,.ssid_len=r->tx.previous.ssid_len,.secret_len=r->tx.previous.secret_len};
+    memcpy(config.ssid,r->tx.previous.ssid,sizeof(config.ssid));
+    memcpy(config.secret,r->tx.previous.secret,sizeof(config.secret));
+    bool submitted=real_station_submit_committed(&config);
+    wifi_zero(&config,sizeof(config));
+    return submitted;
+}
+static void maintenance_poll(runtime_t *r)
+{
+    real_station_status_t st={0};
+    if(real_station_status(&st)) {
+        if(!st.maintenance) return;
+        if(st.finished) {
+            if(!st.cleanup_ok || !real_station_release_committed()) return;
+            if(r->reconnect_failures<5u) ++r->reconnect_failures;
+            r->reconnect_at=monotonic_ms(NULL)+(1000u << r->reconnect_failures);
+        } else if(st.ip_ready && !st.failed) {
+            r->reconnect_failures=0;
         }
         return;
     }
-    if(r->radio_dispatch_failed || (have && status.failed)) event=WIFI_EVENT_LINK_LOST;
+    if(monotonic_ms(NULL)>=r->reconnect_at) (void)submit_committed(r);
+}
+static void real_station_poll(runtime_t *r)
+{
+    wifi_owner_token_t token;
+    if(!wifi_owner_active_token(&r->owner,&token)) { r->restoring=false; maintenance_poll(r); return; }
+    real_station_token_t expected=station_token(token);
+    real_station_status_t st={0};
+    bool have=real_station_status(&st);
+    if(!r->radio_dispatched || !matching_token(token,r->radio_token)) {
+        r->radio_token=token; r->radio_dispatched=true; r->radio_dispatch_failed=false; r->restoring=false;
+    }
+    if(r->tx.state==WIFI_TX_ROLLBACK) {
+        if(have && !st.maintenance) {
+            bool match=st.token.epoch==expected.epoch && st.token.ticket==expected.ticket &&
+                st.token.prior_generation==expected.prior_generation && !memcmp(st.token.id,expected.id,16);
+            if(!match) return;
+            if(!st.finished) { real_station_stop(expected); return; }
+            if(!st.cleanup_ok) {
+                if(wifi_tx_rollback_ready(&r->tx)) (void)wifi_owner_post_event(&r->owner,&token,WIFI_EVENT_ROLLBACK_FAILED);
+                return;
+            }
+            if(!real_station_release(expected)) return;
+            have=false;
+        }
+        if(!wifi_tx_rollback_ready(&r->tx)) return;
+        if(!r->tx.generation) {
+            if(have && st.maintenance) { real_station_stop_committed(); return; }
+            (void)wifi_owner_post_event(&r->owner,&token,WIFI_EVENT_ROLLBACK_SUCCESS);
+            return;
+        }
+        if(have && st.maintenance && !r->restoring) {
+            if(!st.finished) { real_station_stop_committed(); return; }
+            if(!st.cleanup_ok || !real_station_release_committed()) {
+                (void)wifi_owner_post_event(&r->owner,&token,WIFI_EVENT_ROLLBACK_FAILED); return;
+            }
+            have=false;
+        }
+        if(!have) {
+            if(!r->restoring) { if(submit_committed(r)) r->restoring=true; }
+            else (void)wifi_owner_post_event(&r->owner,&token,WIFI_EVENT_ROLLBACK_FAILED);
+            return;
+        }
+        if(!st.maintenance) return;
+        if(st.ip_ready && !st.failed && !st.finished) {
+            (void)wifi_owner_post_event(&r->owner,&token,WIFI_EVENT_ROLLBACK_SUCCESS);
+        } else if(st.finished || st.failed) {
+            (void)wifi_owner_post_event(&r->owner,&token,WIFI_EVENT_ROLLBACK_FAILED);
+        }
+        return;
+    }
+    /* Committed maintenance yields before an admitted candidate may touch the
+     * radio; cleanup failure retains exclusion rather than reusing the SDK. */
+    if(have && st.maintenance) {
+        if(!st.finished) real_station_stop_committed();
+        else if(st.cleanup_ok) (void)real_station_release_committed();
+        else r->radio_dispatch_failed=true;
+        if(!r->radio_dispatch_failed && monotonic_ms(NULL)-r->tx.started_ms<45000u) return;
+    }
+    if(r->tx.state==WIFI_TX_CONNECTING && !have && !r->radio_dispatch_failed) {
+        real_station_config_t config={.mode=r->tx.candidate.mode,.ssid_len=r->tx.candidate.ssid_len,.secret_len=r->tx.candidate.secret_len};
+        memcpy(config.ssid,r->tx.candidate.ssid,sizeof(config.ssid));
+        memcpy(config.secret,r->tx.candidate.secret,sizeof(config.secret));
+        bool submitted=real_station_submit(expected,&config); wifi_zero(&config,sizeof(config));
+        if(submitted) { have=real_station_status(&st); }
+    }
+    bool matching=have && !st.maintenance && st.token.epoch==expected.epoch && st.token.ticket==expected.ticket &&
+        st.token.prior_generation==expected.prior_generation && !memcmp(st.token.id,expected.id,16);
+    wifi_event_t event;
+    if(r->radio_dispatch_failed || (matching && st.failed)) event=WIFI_EVENT_LINK_LOST;
     else if(monotonic_ms(NULL)-r->tx.started_ms>=45000u) event=WIFI_EVENT_TIMEOUT;
-    else if(have && status.associated && r->tx.state==WIFI_TX_CONNECTING) event=WIFI_EVENT_ASSOCIATED;
-    else if(have && status.ip_ready && r->tx.state==WIFI_TX_VALIDATING_IP) event=WIFI_EVENT_IP_READY;
+    else if(matching && st.associated && r->tx.state==WIFI_TX_CONNECTING) event=WIFI_EVENT_ASSOCIATED;
+    else if(matching && st.ip_ready && r->tx.state==WIFI_TX_VALIDATING_IP) event=WIFI_EVENT_IP_READY;
     else return;
-    if(wifi_owner_post_event(&r->owner,&token,event)) ESP_LOGI(TAG,"owner radio event admitted=%u",(unsigned)event);
-    /* Deliberately never post STABILITY_COMPLETE: periodic samples do not
-     * establish uninterrupted stability or authorize persistent promotion. */
+    (void)wifi_owner_post_event(&r->owner,&token,event);
+    /* Observation remains diagnostic; no stability completion or promotion. */
 }
 #endif
 static void real_scan_poll(runtime_t *r)
