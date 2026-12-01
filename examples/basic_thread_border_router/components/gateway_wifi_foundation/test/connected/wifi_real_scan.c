@@ -46,8 +46,9 @@ static void scan_worker(void *unused)
         wifi_scan_config_t config={0};
         config.show_hidden=true;
         config.scan_type=WIFI_SCAN_TYPE_ACTIVE;
-        config.scan_time.active.min=30;
-        config.scan_time.active.max=80;
+        /* Use the IDF defaults required when Bluetooth is enabled. */
+        config.scan_time.active.min=WIFI_ACTIVE_SCAN_MIN_DEFAULT_TIME;
+        config.scan_time.active.max=WIFI_ACTIVE_SCAN_MAX_DEFAULT_TIME;
         BLE_STACK_DIAG("scan_before","wifi_scan");
         esp_err_t err=esp_wifi_scan_start(&config,true);
         if(err!=ESP_OK) {
