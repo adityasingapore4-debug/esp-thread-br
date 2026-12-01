@@ -21,15 +21,8 @@ all Wi-Fi driver events have drained or provide an owner transaction identity.
 High-level `IP_EVENT_STA_LOST_IP` can be delayed or omitted on quick recovery.
 No production validation or promotion is inferred from this fixture.
 
-For disposable lab use only: with a debugger, write `g_station_lab_mailbox`
-fields while `ready` is zero and write `0x534c4142` to `ready` last. The worker
-wipes the mailbox after copying. Do not put secrets in firmware, build flags,
-logs, shell history or debugger transcripts. One consumed mailbox per boot;
-subsequent mailboxes are wiped and cannot start another attempt. The worker
-owns both scan and station calls. Existing BLE Apply remains rejected.
-
-The worker's monotonic loop limits observation to 45 seconds and its disconnect
-poll to five seconds when SDK calls return. ESP-NETIF's synchronous lwIP IPC
+The former S1 fixture used a 45-second observation loop and a five-second
+disconnect poll when SDK calls returned; that fixture has been removed. ESP-NETIF's synchronous lwIP IPC
 uses `tcpip_api_call`, which waits without an exposed timeout. Thus an SDK or
 TCP/IP task stall is not proven to satisfy a hard end-to-end cleanup bound;
 this fixture is development-only and that limitation remains open.

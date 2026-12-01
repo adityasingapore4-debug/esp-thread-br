@@ -4,7 +4,7 @@
 # still contain no synthetic runtime sources or startup hook.
 set(wifi_fixture_requires esp_timer freertos esp_hw_support ble_bridge device_core auth_domains
     node_identity control_frame operation_context response_profile
-    response_transfer control_response_consumer esp_wifi esp_netif esp_event lwip nvs_flash)
+    response_transfer control_response_consumer esp_wifi esp_netif nvs_flash)
 if(CONFIG_UN_GATEWAY_DEV_WIFI_BLE_QUALIFICATION)
     set(foundation "${CMAKE_CURRENT_LIST_DIR}/../gateway_wifi_foundation")
     idf_component_register(SRCS
