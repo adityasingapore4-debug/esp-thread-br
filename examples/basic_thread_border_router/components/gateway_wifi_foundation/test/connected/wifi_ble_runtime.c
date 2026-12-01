@@ -242,6 +242,11 @@ static void real_station_poll(runtime_t *r)
 {
     wifi_owner_token_t token;
     if(!wifi_owner_active_token(&r->owner,&token)) { r->restoring=false; maintenance_poll(r); return; }
+    /* The owner can retain the transaction slot briefly after publishing its
+     * terminal result. A restored committed connection must not be stopped in
+     * that interval as if it were still yielding to a candidate. */
+    if(r->tx.state==WIFI_TX_IDLE || r->tx.state==WIFI_TX_COMMITTED ||
+       r->tx.state==WIFI_TX_FAILED || r->tx.state==WIFI_TX_CANCELLED) return;
     real_station_token_t expected=station_token(token);
     real_station_status_t st={0};
     bool have=real_station_status(&st);

@@ -35,6 +35,7 @@ int main(void){
  st.finished=true;st.cleanup_ok=true;real_station_poll(&r);assert(candidate_submits==0);real_station_poll(&r);assert(candidate_submits==1 && !st.maintenance);
  r.tx.state=WIFI_TX_ROLLBACK;real_station_poll(&r);assert(stops==2);st.finished=true;st.cleanup_ok=true;real_station_poll(&r);assert(committed_submits==2 && r.restoring);
  st.ip_ready=true;real_station_poll(&r);assert(last_event==WIFI_EVENT_ROLLBACK_SUCCESS);
+ r.tx.state=WIFI_TX_CANCELLED; int stopped=stops; real_station_poll(&r); assert(stops==stopped);
  active=false;st.ip_ready=false;st.finished=true;st.cleanup_ok=true;now=100;real_station_poll(&r);assert(r.reconnect_at>now);int before=committed_submits;real_station_poll(&r);assert(committed_submits==before);now=r.reconnect_at;real_station_poll(&r);assert(committed_submits==before+1);
  active=true;r.tx.state=WIFI_TX_CONNECTING;st.finished=true;st.cleanup_ok=false;real_station_poll(&r);assert(last_event==WIFI_EVENT_LINK_LOST && candidate_submits==1);
  puts("real owner radio arbitration tests passed");return 0;
