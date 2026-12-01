@@ -9,3 +9,12 @@ typedef struct { real_scan_token_t token; uint8_t count; bool truncated; real_sc
 bool real_scan_start(void);
 bool real_scan_submit(real_scan_token_t token);
 bool real_scan_receive(real_scan_result_t *result);
+
+/* All station observations retain the owner identity copied at dispatch. */
+typedef struct { uint64_t epoch, ticket; uint32_t prior_generation; uint8_t id[16]; } real_station_token_t;
+typedef struct { uint8_t mode, ssid_len, secret_len, ssid[32], secret[63]; } real_station_config_t;
+typedef struct { real_station_token_t token; bool associated, ip_ready, failed, finished, cleanup_ok; } real_station_status_t;
+bool real_station_submit(real_station_token_t token, const real_station_config_t *config);
+bool real_station_status(real_station_status_t *status);
+void real_station_stop(real_station_token_t token);
+bool real_station_release(real_station_token_t token);
