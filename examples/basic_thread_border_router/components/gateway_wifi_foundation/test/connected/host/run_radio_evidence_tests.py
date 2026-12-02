@@ -23,7 +23,7 @@ static uint64_t clock_us;
 static int s_station_gate;
 #define portENTER_CRITICAL(p) do { (void)(p); assert(!locked); locked=1; } while(0)
 #define portEXIT_CRITICAL(p) do { (void)(p); assert(locked); locked=0; } while(0)
-static int64_t esp_timer_get_time(void) { assert(!locked); return (int64_t)clock_us; }
+static int64_t esp_timer_get_time(void) { assert(locked); return (int64_t)clock_us; }
 #define OBSERVATION_MAX_GAP_US 750000u
 #define OBSERVATION_WINDOW_US 5000000u
 '''

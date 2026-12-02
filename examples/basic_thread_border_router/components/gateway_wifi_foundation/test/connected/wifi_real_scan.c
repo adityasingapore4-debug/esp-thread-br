@@ -460,8 +460,8 @@ bool real_station_release_committed(void)
 }
 
 /* Lock order: carrier/P2 -> station gate -> native owner CAS.
- * Worker and netif/event callbacks take only the station gate. No live SDK,
- * TCP/IP, BLE/P2 or storage calls under this lock. The completion reservation
+ * Worker and netif/event callbacks take only the station gate. Only the documented lock-free esp_timer_get_time clock read and
+ * owner atomics run under this lock; no radio/TCPIP/BLE/storage calls. The completion reservation
  * does not grant persistence authority. */
 static bool evidence_identity(real_station_token_t token)
 {
@@ -479,8 +479,8 @@ bool real_station_publish_validation(real_station_token_t token, uint64_t stable
     uint64_t started_ms, bool (*publish)(void *), void *arg)
 {
     if(!publish) return false;
-    uint64_t t=(uint64_t)esp_timer_get_time();
     portENTER_CRITICAL(&s_station_gate);
+    uint64_t t=(uint64_t)esp_timer_get_time();
     bool ok=evidence_identity(token) && evidence_fresh(t) &&
         s_observed_since_us && s_sample_start_us>=s_observed_since_us &&
         s_sample_start_us-s_observed_since_us>=OBSERVATION_WINDOW_US &&
@@ -495,9 +495,9 @@ real_promotion_result_t real_station_guard_promotion(real_station_token_t token,
     bool (*admit)(void *), void *arg)
 {
     if(!admit) return REAL_PROMOTION_INVALID;
-    uint64_t t=(uint64_t)esp_timer_get_time();
     real_promotion_result_t result=REAL_PROMOTION_WAIT;
     portENTER_CRITICAL(&s_station_gate);
+    uint64_t t=(uint64_t)esp_timer_get_time();
     if(!evidence_identity(token) || !s_validation_published || !s_sample_end_us)
         result=REAL_PROMOTION_INVALID;
     else if(t>=s_sample_end_us && !evidence_fresh(t)) {
@@ -516,8 +516,8 @@ real_promotion_result_t real_station_guard_promotion(real_station_token_t token,
 bool real_station_status(real_station_status_t *out)
 {
     if(!out) return false;
-    uint64_t t=(uint64_t)esp_timer_get_time();
     portENTER_CRITICAL(&s_station_gate);
+    uint64_t t=(uint64_t)esp_timer_get_time();
     bool busy=s_station_busy;
     if(busy) {
         if(!s_station_status.maintenance && s_observer_armed && s_sample_end_us &&
