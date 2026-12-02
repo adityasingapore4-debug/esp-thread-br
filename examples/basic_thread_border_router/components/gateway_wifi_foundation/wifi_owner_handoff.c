@@ -583,10 +583,16 @@ static bool status_project(const wifi_owner_handoff_t *o, wifi_response_t *r)
         memcpy(r->u.status.ssid,tx->previous.ssid,r->u.status.ssid_len);
         r->u.status.state = 1u;
     }
-    /* Same conservative projection as offline fixture: no radio proof. */
+    /* Only the owner-maintained committed reservation may supply connectivity. */
+    if (tx->generation && terminal(tx->state)) {
+        if (o->committed_radio_state >= 2u && o->committed_radio_state <= 4u)
+            r->u.status.state = o->committed_radio_state;
+        if (o->committed_radio_state == 3u) r->u.status.flags |= 2u;
+        if (o->committed_radio_state == 4u) r->u.status.flags |= 6u;
+    }
     if (tx->state == WIFI_TX_ROLLBACK) r->u.status.state = 6u;
     else if (!terminal(tx->state)) r->u.status.state = 2u;
-    else if (tx->state == WIFI_TX_FAILED) r->u.status.state = 5u;
+    else if (tx->state == WIFI_TX_FAILED && o->committed_radio_state < 3u) r->u.status.state = 5u;
     return true;
 }
 static void execute_scan(wifi_owner_handoff_t *o, const wifi_owner_local_request_t *q,

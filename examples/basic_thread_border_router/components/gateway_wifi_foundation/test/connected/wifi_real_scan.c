@@ -416,8 +416,22 @@ bool real_station_release_committed(void)
 bool real_station_status(real_station_status_t *out)
 {
     if(!out) return false;
-    portENTER_CRITICAL(&s_station_gate); bool busy=s_station_busy; if(busy) *out=s_station_status; portEXIT_CRITICAL(&s_station_gate);
+    portENTER_CRITICAL(&s_station_gate); bool busy=s_station_busy; if(busy) { *out=s_station_status; out->failed |= s_observer_invalid || s_station_stop; } portEXIT_CRITICAL(&s_station_gate);
     return busy;
+}
+bool real_station_promote(real_station_token_t token)
+{
+    portENTER_CRITICAL(&s_station_gate);
+    bool ok=s_station_busy && !s_station_status.maintenance &&
+        same_station(token,s_station_status.token) && !s_station_stop &&
+        !s_station_status.failed && !s_station_status.finished &&
+        !s_observer_invalid && s_station_status.ip_ready;
+    if(ok) {
+        s_station_status.maintenance=true;
+        memset(&s_station_status.token,0,sizeof(s_station_status.token));
+    }
+    portEXIT_CRITICAL(&s_station_gate);
+    return ok;
 }
 void real_station_stop(real_station_token_t token)
 {

@@ -238,7 +238,11 @@ static void maintenance_poll(runtime_t *r)
 {
     real_station_status_t st={0};
     if(real_station_status(&st)) {
-        if(!st.maintenance) return;
+        if(!st.maintenance) {
+            if(!st.finished) real_station_stop(st.token);
+            else if(st.cleanup_ok) (void)real_station_release(st.token);
+            return;
+        }
         if(st.finished) {
             if(!st.cleanup_ok || !real_station_release_committed()) return;
             if(r->reconnect_failures<5u) ++r->reconnect_failures;
@@ -257,7 +261,18 @@ static void real_station_poll(runtime_t *r)
     /* The owner can retain the transaction slot briefly after publishing its
      * terminal result. A restored committed connection must not be stopped in
      * that interval as if it were still yielding to a candidate. */
-    if(r->tx.state==WIFI_TX_IDLE || r->tx.state==WIFI_TX_COMMITTED ||
+    if(r->tx.state==WIFI_TX_COMMITTED) {
+        real_station_token_t promoted=station_token(token);
+        if(!real_station_promote(promoted)) {
+            real_station_status_t completed={0};
+            if(real_station_status(&completed) && !completed.maintenance) {
+                if(!completed.finished) real_station_stop(promoted);
+                else if(completed.cleanup_ok) (void)real_station_release(promoted);
+            }
+        }
+        return;
+    }
+    if(r->tx.state==WIFI_TX_IDLE ||
        r->tx.state==WIFI_TX_FAILED || r->tx.state==WIFI_TX_CANCELLED) return;
     real_station_token_t expected=station_token(token);
     real_station_status_t st={0};
@@ -292,7 +307,10 @@ static void real_station_poll(runtime_t *r)
             have=false;
         }
         if(!have) {
-            if(!r->restoring) { if(submit_committed(r)) r->restoring=true; }
+            if(!r->restoring) {
+                if(submit_committed(r)) r->restoring=true;
+                else (void)wifi_owner_post_event(&r->owner,&token,WIFI_EVENT_ROLLBACK_FAILED);
+            }
             else (void)wifi_owner_post_event(&r->owner,&token,WIFI_EVENT_ROLLBACK_FAILED);
             return;
         }
@@ -372,6 +390,16 @@ static void owner_task(void *arg)
     if (!period) period = 1u;
     BLE_STACK_DIAG("gateway_owner_start", "gateway_owner");
     for (;;) {
+#if CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN && CONFIG_UN_GATEWAY_DEV_WIFI_REAL_APPLY
+        /* Only committed maintenance is allowed to supply status flags. */
+        real_station_status_t committed_status={0};
+        r->owner.committed_radio_state=0u;
+        if (real_station_status(&committed_status) && committed_status.maintenance &&
+            !committed_status.finished && !committed_status.failed) {
+            r->owner.committed_radio_state=committed_status.ip_ready ? 4u :
+                committed_status.associated ? 3u : 2u;
+        }
+#endif
 #if !CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN
         synthetic_radio(r);
 #endif

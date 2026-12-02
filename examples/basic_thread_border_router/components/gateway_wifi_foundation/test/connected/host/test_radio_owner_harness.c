@@ -13,19 +13,20 @@ typedef struct { int state; bool restarting,restart_required; } recovery_t;
 typedef struct { bool previous_loaded,boundary_unresolved; uint32_t generation; real_station_config_t previous,candidate; tx_state state; uint64_t started_ms; } tx_t;
 typedef struct { int unused; } owner_t;
 typedef struct { tx_t tx; owner_t owner; recovery_t recovery; bool radio_dispatched,radio_dispatch_failed,restoring; uint8_t reconnect_failures; uint64_t reconnect_at; wifi_owner_token_t radio_token; } runtime_t;
-static bool active,occupied,rollback_ready=true; static uint64_t now; static wifi_owner_token_t tok={.epoch=1,.ticket=2,.prior_generation=3,.id={5}}; static real_station_status_t st; static int candidate_submits,committed_submits,stops,events; static wifi_event_t last_event;
+static bool active,occupied,rollback_ready=true,fail_committed_submit; static uint64_t now; static wifi_owner_token_t tok={.epoch=1,.ticket=2,.prior_generation=3,.id={5}}; static real_station_status_t st; static int candidate_submits,committed_submits,stops,events; static wifi_event_t last_event;
 static uint64_t monotonic_ms(void *p){(void)p;return now;}
 static bool wifi_owner_active_token(owner_t *o,wifi_owner_token_t *t){(void)o;*t=tok;return active;}
 static bool wifi_tx_rollback_ready(tx_t *t){(void)t;return rollback_ready;}
 static bool wifi_owner_post_event(owner_t *o,wifi_owner_token_t *t,wifi_event_t e){(void)o;(void)t;events++;last_event=e;return true;}
 static void wifi_zero(void *p,size_t n){memset(p,0,n);}
 static bool real_station_status(real_station_status_t *p){if(occupied)*p=st;return occupied;}
-static bool real_station_submit_committed(const real_station_config_t *p){assert(p->ssid_len); committed_submits++;occupied=true;memset(&st,0,sizeof st);st.maintenance=true;return true;}
+static bool real_station_submit_committed(const real_station_config_t *p){assert(p->ssid_len); committed_submits++;if(fail_committed_submit)return false;occupied=true;memset(&st,0,sizeof st);st.maintenance=true;return true;}
 static bool real_station_submit(real_station_token_t t,const real_station_config_t *p){assert(p->ssid_len);candidate_submits++;occupied=true;memset(&st,0,sizeof st);st.token=t;return true;}
 static void real_station_stop_committed(void){stops++;}
 static void real_station_stop(real_station_token_t t){(void)t;stops++;}
 static bool real_station_release_committed(void){if(!st.cleanup_ok)return false;occupied=false;return true;}
 static bool real_station_release(real_station_token_t t){(void)t;if(!st.cleanup_ok)return false;occupied=false;return true;}
+static bool real_station_promote(real_station_token_t t){if(!occupied || st.maintenance || st.failed || st.finished || !st.ip_ready || memcmp(&t,&st.token,sizeof t))return false;st.maintenance=true;memset(&st.token,0,sizeof st.token);return true;}
 
 /* IMPLEMENTATION */
 static runtime_t fixture(void){runtime_t r={0};r.tx.previous_loaded=true;r.tx.generation=3;r.tx.previous.ssid_len=1;r.tx.candidate.ssid_len=1;return r;}
@@ -49,5 +50,16 @@ int main(void){
  active=true; tok.ticket++; tok.id[0]++; r.tx.state=WIFI_TX_CONNECTING;
  int before_candidate=candidate_submits; real_station_poll(&r);
  assert(candidate_submits==before_candidate+1 && occupied && st.token.ticket==tok.ticket);
+ /* An unavailable radio submission terminates rollback rather than retrying forever. */
+ r=fixture(); r.tx.state=WIFI_TX_ROLLBACK; occupied=false; fail_committed_submit=true;
+ prior_events=events; real_station_poll(&r);
+ assert(events==prior_events+1 && last_event==WIFI_EVENT_ROLLBACK_FAILED && !r.restoring);
+ /* The exact durable candidate transfers without disconnecting. */
+ r=fixture(); r.tx.state=WIFI_TX_COMMITTED; occupied=true; memset(&st,0,sizeof st); st.token=tok; st.ip_ready=true;
+ stopped=stops; real_station_poll(&r); assert(st.maintenance && stops==stopped);
+ /* A lost promoted candidate is cleaned up even after the owner slot retires. */
+ r=fixture(); r.tx.state=WIFI_TX_COMMITTED; occupied=true; memset(&st,0,sizeof st); st.token=tok; st.failed=true;
+ real_station_poll(&r); assert(stops==stopped+1); active=false; st.finished=true; st.cleanup_ok=true;
+ real_station_poll(&r); assert(!occupied);
  puts("real owner radio arbitration tests passed");return 0;
 }

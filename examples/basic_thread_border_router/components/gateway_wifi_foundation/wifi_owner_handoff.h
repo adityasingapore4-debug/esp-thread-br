@@ -72,6 +72,8 @@ typedef struct {
     uint32_t pending_reply_ticket;
     wifi_owner_local_request_t local_request;
     wifi_owner_scan_t scan;
+    /* Owner-only snapshot of verified committed maintenance, never candidate. */
+    uint8_t committed_radio_state;
 #endif
     /* Immutable during ACTIVE, including event producer reservations. */
     ble_carrier_lifetime_t binding;

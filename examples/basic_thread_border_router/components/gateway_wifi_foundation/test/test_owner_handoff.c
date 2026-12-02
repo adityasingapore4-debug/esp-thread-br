@@ -493,6 +493,12 @@ static void test_local_cancel(void)
     assert(r.body[20] == 4u && f.disk.writes == 1u);
     r = local_call(&f,1,0); expect_success(&r,1,16,0);
     assert(r.body[7] == 1u && r.body[8] == 1u && r.body[9] == 1u);
+    f.owner.committed_radio_state=2u;
+    r = local_call(&f,1,0); assert(r.body[8] == 1u && r.body[9] == 2u);
+    f.owner.committed_radio_state=3u;
+    r = local_call(&f,1,0); assert(r.body[8] == 3u && r.body[9] == 3u);
+    f.owner.committed_radio_state=4u;
+    r = local_call(&f,1,0); assert(r.body[8] == 7u && r.body[9] == 4u);
     ++current.local_session; ++current.local_binding_epoch;
     r = local_call(&f,4,1); expect_failure(&r,OPERATION_RESULT_DOMAIN_SERVICE,4u);
     r = local_call(&f,5,1); expect_failure(&r,OPERATION_RESULT_DOMAIN_SERVICE,4u);

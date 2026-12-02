@@ -18,6 +18,8 @@ bool real_station_submit(real_station_token_t token, const real_station_config_t
 bool real_station_status(real_station_status_t *status);
 void real_station_stop(real_station_token_t token);
 bool real_station_release(real_station_token_t token);
+/* Transfer only the exact live, successfully promoted candidate. */
+bool real_station_promote(real_station_token_t token);
 
 /* Maintenance uses only an owner-supplied verified committed record; it has no
  * transaction identity and cannot supply candidate authority. */
