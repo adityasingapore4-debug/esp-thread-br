@@ -23,6 +23,9 @@ if(CONFIG_UN_GATEWAY_DEV_WIFI_BLE_QUALIFICATION)
             "${foundation}/test/connected/wifi_real_scan.c"
             "${foundation}/wifi_store_nvs.c")
     endif()
+    if(CONFIG_UN_GATEWAY_DEV_WIFI_PERSISTENCE)
+        target_compile_definitions(${COMPONENT_LIB} PRIVATE WIFI_NVS_REAL_DEVELOPMENT_PERSISTENCE=1)
+    endif()
     # Native S32C1I is restricted to the owner control word in internal
     # DRAM, enforced by wifi_owner_handoff_init. Leave the IDF PSRAM
     # workaround active for every other TU (including recovery and runtime).

@@ -17,13 +17,14 @@ for test_name in test_wifi test_closure test_review test_codec_qualification tes
         "$foundation/test/$test_name.c" -pthread -o "$out_dir/$test_name"
     "$out_dir/$test_name"
 done
-for variant in locked synthetic; do
+for variant in locked synthetic real_dev; do
     defines=()
     if [[ $variant == synthetic ]]; then defines+=(-DWIFI_NVS_ISOLATED_SYNTHETIC_TEST); fi
+    if [[ $variant == real_dev ]]; then defines+=(-DWIFI_NVS_REAL_DEVELOPMENT_PERSISTENCE -DUN_ADR091_PHYSICAL_BLE_QUALIFICATION); fi
     cc "${flags[@]}" "${defines[@]}" -I"$foundation/test/nvs_stub" \
         "$foundation/wifi_store_nvs.c" "$foundation/test/test_nvs_adapter.c" \
         -o "$out_dir/nvs_$variant"
     "$out_dir/nvs_$variant"
-    if [[ $variant == synthetic ]]; then "$out_dir/nvs_$variant" commit; fi
+    if [[ $variant != locked ]]; then "$out_dir/nvs_$variant" commit; fi
 done
 python3 "$foundation/test/test_vectors.py"

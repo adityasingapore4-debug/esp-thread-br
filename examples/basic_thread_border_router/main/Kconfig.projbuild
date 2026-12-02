@@ -59,6 +59,15 @@ config UN_GATEWAY_DEV_WIFI_REAL_APPLY
         Allow authenticated Companion Apply to exercise station association
         and DHCP. Persistent promotion remains disabled. Never release.
 
+config UN_GATEWAY_DEV_WIFI_PERSISTENCE
+    bool "Persistent authenticated Wi-Fi configuration (development only)"
+    depends on UN_GATEWAY_DEV_WIFI_REAL_APPLY
+    default n
+    help
+        Enables the Gateway-owned two-slot NVS adapter for the real radio
+        development profile. Promotion still requires the owner validation
+        and irreversible admission gates. Never enable in a release image.
+
 config UN_GATEWAY_DEV_P4_AUTH_PREPARE
     bool "Prepare P4 Local authentication runtime (development only)"
     depends on !UN_GATEWAY_G1A_ENABLE_PRODUCT_TRAFFIC

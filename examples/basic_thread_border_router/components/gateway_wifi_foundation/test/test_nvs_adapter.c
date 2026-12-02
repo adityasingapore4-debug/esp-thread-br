@@ -51,7 +51,7 @@ int main(int argc, char **argv)
     assert(io.read(io.ctx,1,bytes,sizeof(bytes),&n)==WIFI_IO_MISSING);
     read_error=99; assert(io.read(io.ctx,1,bytes,sizeof(bytes),&n)==WIFI_IO_ERROR);
     read_error=0;
-#if defined(WIFI_NVS_ISOLATED_SYNTHETIC_TEST) || defined(WIFI_NVS_DISPOSABLE_HARDWARE_QUALIFICATION)
+#if defined(WIFI_NVS_ISOLATED_SYNTHETIC_TEST) || defined(WIFI_NVS_DISPOSABLE_HARDWARE_QUALIFICATION) || defined(WIFI_NVS_REAL_DEVELOPMENT_PERSISTENCE)
 #ifdef WIFI_NVS_DISPOSABLE_HARDWARE_QUALIFICATION
     assert(!io.write(io.ctx,0,bytes,28) && !writes);
     wifi_config_t fixture={.mode=1,.ssid_len=4,.secret_len=8};

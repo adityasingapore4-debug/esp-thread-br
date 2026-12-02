@@ -9,10 +9,15 @@ static bool subsystem_uncertain;
     (!defined(UN_ADR091_PHYSICAL_BLE_QUALIFICATION) || defined(WIFI_NVS_ISOLATED_SYNTHETIC_TEST))
 #error "Disposable hardware NVS requires the physical BLE qualification profile"
 #endif
-#if defined(WIFI_NVS_ISOLATED_SYNTHETIC_TEST) || defined(WIFI_NVS_DISPOSABLE_HARDWARE_QUALIFICATION)
-static const bool fixture_writes=true;
+#if defined(WIFI_NVS_REAL_DEVELOPMENT_PERSISTENCE) && \
+    (!defined(UN_ADR091_PHYSICAL_BLE_QUALIFICATION) || \
+     defined(WIFI_NVS_DISPOSABLE_HARDWARE_QUALIFICATION) || defined(WIFI_NVS_ISOLATED_SYNTHETIC_TEST))
+#error "Real development persistence requires its own physical profile"
+#endif
+#if defined(WIFI_NVS_ISOLATED_SYNTHETIC_TEST) || defined(WIFI_NVS_DISPOSABLE_HARDWARE_QUALIFICATION) || defined(WIFI_NVS_REAL_DEVELOPMENT_PERSISTENCE)
+static const bool writes_enabled=true;
 #else
-static const bool fixture_writes=false;
+static const bool writes_enabled=false;
 #endif
 #ifdef WIFI_NVS_DISPOSABLE_HARDWARE_QUALIFICATION
 /* Fail closed on every persistent write: this profile cannot persist customer
@@ -79,7 +84,7 @@ static wifi_io_result_t read_slot(void *ctx, unsigned slot, uint8_t *p, size_t c
 static bool write_slot(void *ctx, unsigned slot, const uint8_t *p, size_t n)
 {
     wifi_nvs_adapter_t *a=ctx;
-    if(!fixture_writes || wifi_nvs_restart_required(a) || slot>1 || n<16 || n>WIFI_STORE_RECORD_MAX) return false;
+    if(!writes_enabled || wifi_nvs_restart_required(a) || slot>1 || n<16 || n>WIFI_STORE_RECORD_MAX) return false;
 #ifdef WIFI_NVS_DISPOSABLE_HARDWARE_QUALIFICATION
     if(!disposable_record(p,n)) return false;
 #endif
@@ -101,7 +106,7 @@ static bool write_slot(void *ctx, unsigned slot, const uint8_t *p, size_t n)
 static bool commit(void *ctx)
 {
     wifi_nvs_adapter_t *a=ctx;
-    if(!fixture_writes || wifi_nvs_restart_required(a) || !a->opened || !a->writable) return false;
+    if(!writes_enabled || wifi_nvs_restart_required(a) || !a->opened || !a->writable) return false;
     bool ok=nvs_commit(a->handle)==ESP_OK;
     if(!ok) a->uncertain=subsystem_uncertain=true;
     return ok;
