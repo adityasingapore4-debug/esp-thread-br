@@ -14,6 +14,13 @@ bool real_scan_receive(real_scan_result_t *result);
 typedef struct { uint64_t epoch, ticket; uint32_t prior_generation; uint8_t id[16]; } real_station_token_t;
 typedef struct { uint8_t mode, ssid_len, secret_len, ssid[32], secret[63]; } real_station_config_t;
 typedef struct { real_station_token_t token; bool associated, ip_ready, failed, finished, cleanup_ok, maintenance; } real_station_status_t;
+/* Both callbacks perform only nonblocking owner CAS/publication. */
+typedef enum { REAL_PROMOTION_WAIT, REAL_PROMOTION_INVALID,
+               REAL_PROMOTION_CONTENDED, REAL_PROMOTION_ADMITTED } real_promotion_result_t;
+bool real_station_publish_validation(real_station_token_t token, uint64_t stable_ms,
+    uint64_t started_ms, bool (*publish)(void *), void *arg);
+real_promotion_result_t real_station_guard_promotion(real_station_token_t token,
+    bool (*admit)(void *), void *arg);
 bool real_station_submit(real_station_token_t token, const real_station_config_t *config);
 bool real_station_status(real_station_status_t *status);
 void real_station_stop(real_station_token_t token);

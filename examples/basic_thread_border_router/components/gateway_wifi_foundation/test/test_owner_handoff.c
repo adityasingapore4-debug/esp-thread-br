@@ -507,8 +507,40 @@ static void test_local_cancel(void)
 }
 #endif
 
+static wifi_promotion_result_t test_guard_result;
+static wifi_promotion_result_t test_promotion_guard(const wifi_owner_token_t *token,
+    bool (*admit)(void *), void *arg)
+{
+    assert(token->ticket && token->epoch);
+    if(test_guard_result!=WIFI_PROMOTION_ADMITTED) return test_guard_result;
+    return admit(arg) ? WIFI_PROMOTION_ADMITTED : WIFI_PROMOTION_CONTENDED;
+}
+static void test_guarded_promotion(void)
+{
+    fixture_t f; init(&f);
+    wifi_owner_set_promotion_guard(&f.owner,test_promotion_guard);
+    wifi_owner_token_t token=start(&f,1); validate(&f,token);
+    test_guard_result=WIFI_PROMOTION_INVALID;
+    assert(wifi_owner_handoff_step(&f.owner,NULL)==WIFI_OWNER_STEP_EVENT);
+    assert(f.tx.state==WIFI_TX_ROLLBACK && !f.disk.writes);
+    init(&f); wifi_owner_set_promotion_guard(&f.owner,test_promotion_guard);
+    token=start(&f,1); validate(&f,token); test_guard_result=WIFI_PROMOTION_WAIT;
+    assert(wifi_owner_handoff_step(&f.owner,NULL)==WIFI_OWNER_STEP_BLOCKED);
+    assert(f.tx.state==WIFI_TX_VALIDATED && !f.disk.writes);
+    f.disk.time+=2000u;
+    assert(wifi_owner_handoff_step(&f.owner,NULL)==WIFI_OWNER_STEP_EVENT);
+    assert(f.tx.state==WIFI_TX_ROLLBACK && !f.disk.writes);
+    init(&f); wifi_owner_set_promotion_guard(&f.owner,test_promotion_guard);
+    token=start(&f,1); validate(&f,token); test_guard_result=WIFI_PROMOTION_ADMITTED;
+    assert(wifi_owner_handoff_step(&f.owner,NULL)==WIFI_OWNER_STEP_PROMOTION);
+    test_guard_result=WIFI_PROMOTION_INVALID;
+    work(&f);
+    assert(wifi_owner_handoff_step(&f.owner,NULL)==WIFI_OWNER_STEP_RECOVERY);
+    assert(f.tx.state==WIFI_TX_COMMITTED && f.disk.writes==1u);
+}
 int main(void)
 {
+    test_guarded_promotion();
 #ifdef UN_ADR091_COMMAND_QUALIFICATION
     test_local_scan();
     test_repeat_after_failed_apply_and_scan();

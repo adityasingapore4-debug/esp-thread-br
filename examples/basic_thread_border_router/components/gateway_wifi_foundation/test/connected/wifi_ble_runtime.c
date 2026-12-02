@@ -25,7 +25,7 @@
 #endif
 
 /* This is the accepted owner composition, not the isolated self-test FSM
- * driver. Only the backend is simulated. No esp_wifi/NVS API is reachable.
+ * driver. The real development profile uses existing radio and NVS workers.
  * One task owns tx/recovery/scan. The host submits guarded requests and
  * performs terminal delivery from copied, secret-free replies. */
 #define OWNER_STACK_BYTES 6144u
@@ -127,7 +127,7 @@ static bool ingress(uint16_t conn,uint8_t *frame,uint16_t len,void *arg)
     wifi_qualification_submit_t result =
         wifi_qualification_apply(&r->owner,conn,frame,len,&reply);
     if (parsed.payload_len >= 2u && parsed.payload[1] == 3u) {
-        unsigned owner_control=atomic_load_explicit(&r->owner.control,memory_order_acquire);
+        unsigned owner_control=wifi_owner_control_snapshot(&r->owner);
         ESP_LOGI(TAG,"apply ingress req=%u outcome=%u control=%u ore_class=%u ore_domain=%u ore_code=%u credits=%u",
                  (unsigned)parsed.request_id,(unsigned)result,owner_control,
                  (unsigned)reply.result.result_class,(unsigned)reply.result.domain,
@@ -218,6 +218,24 @@ static real_station_token_t station_token(wifi_owner_token_t t)
     real_station_token_t x={.epoch=t.epoch,.ticket=t.ticket,.prior_generation=t.prior_generation};
     memcpy(x.id,t.id,sizeof(x.id)); return x;
 }
+#if CONFIG_UN_GATEWAY_DEV_WIFI_PERSISTENCE
+static wifi_promotion_result_t radio_promotion_guard(const wifi_owner_token_t *token,
+    bool (*admit)(void *), void *arg)
+{
+    switch(real_station_guard_promotion(station_token(*token),admit,arg)) {
+    case REAL_PROMOTION_ADMITTED: return WIFI_PROMOTION_ADMITTED;
+    case REAL_PROMOTION_CONTENDED: return WIFI_PROMOTION_CONTENDED;
+    case REAL_PROMOTION_WAIT: return WIFI_PROMOTION_WAIT;
+    default: return WIFI_PROMOTION_INVALID;
+    }
+}
+typedef struct { runtime_t *runtime; wifi_owner_token_t token; } validation_publication_t;
+static bool publish_validation(void *arg)
+{
+    validation_publication_t *p=arg;
+    return wifi_owner_post_event(&p->runtime->owner,&p->token,WIFI_EVENT_STABILITY_COMPLETE);
+}
+#endif
 static bool matching_token(wifi_owner_token_t a, wifi_owner_token_t b)
 { return a.epoch==b.epoch && a.ticket==b.ticket && a.prior_generation==b.prior_generation && !memcmp(a.id,b.id,16); }
 static bool submit_committed(runtime_t *r)
@@ -274,6 +292,9 @@ static void real_station_poll(runtime_t *r)
     }
     if(r->tx.state==WIFI_TX_IDLE ||
        r->tx.state==WIFI_TX_FAILED || r->tx.state==WIFI_TX_CANCELLED) return;
+    /* Post-gate radio loss cannot revoke storage. Worker cleanup and the
+     * committed handoff/rejoin handle it after the durable disposition. */
+    if(r->tx.state==WIFI_TX_COMMITTING) return;
     real_station_token_t expected=station_token(token);
     real_station_status_t st={0};
     bool have=real_station_status(&st);
@@ -344,9 +365,16 @@ static void real_station_poll(runtime_t *r)
     else if(monotonic_ms(NULL)-r->tx.started_ms>=45000u) event=WIFI_EVENT_TIMEOUT;
     else if(matching && st.associated && r->tx.state==WIFI_TX_CONNECTING) event=WIFI_EVENT_ASSOCIATED;
     else if(matching && st.ip_ready && r->tx.state==WIFI_TX_VALIDATING_IP) event=WIFI_EVENT_IP_READY;
+#if CONFIG_UN_GATEWAY_DEV_WIFI_PERSISTENCE
+    else if(matching && r->tx.state==WIFI_TX_STABILITY) {
+        validation_publication_t p={.runtime=r,.token=token};
+        if(real_station_publish_validation(expected,r->tx.stable_ms,r->tx.started_ms,publish_validation,&p))
+            ESP_LOGI(TAG,"candidate observed stability admitted to owner");
+        return;
+    }
+#endif
     else return;
     (void)wifi_owner_post_event(&r->owner,&token,event);
-    /* Observation remains diagnostic; no stability completion or promotion. */
 }
 #endif
 static void real_scan_poll(runtime_t *r)
@@ -450,6 +478,9 @@ bool wifi_ble_runtime_start(void)
         !wifi_tx_init(&r->tx,wifi_recovery_interface(&r->recovery)) ||
         !wifi_recovery_seal_boot(&r->recovery) ||
         !wifi_owner_handoff_init(&r->owner,&r->tx,&r->recovery)) return false;
+#if CONFIG_UN_GATEWAY_DEV_WIFI_PERSISTENCE
+    wifi_owner_set_promotion_guard(&r->owner,radio_promotion_guard);
+#endif
     r->replies = xQueueCreate(REPLY_QUEUE_DEPTH,sizeof(wifi_qualification_reply_t));
     r->storage_jobs = xQueueCreate(1u,sizeof(wifi_storage_job_t));
 #if CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN
@@ -485,7 +516,11 @@ bool wifi_ble_runtime_start(void)
     s_started = true;
 #if CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN
 #if CONFIG_UN_GATEWAY_DEV_WIFI_REAL_APPLY
+#if CONFIG_UN_GATEWAY_DEV_WIFI_PERSISTENCE
+    ESP_LOGW(TAG,"DEV ONLY: authenticated real Apply; guarded persistent promotion enabled");
+#else
     ESP_LOGW(TAG,"DEV ONLY: authenticated real Apply; promotion disabled");
+#endif
 #else
     ESP_LOGW(TAG,"DEV ONLY: real scan, no station connection or credential writes");
 #endif

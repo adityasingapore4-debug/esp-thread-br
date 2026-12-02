@@ -32,6 +32,13 @@ typedef struct {
     wifi_event_t event;
 } wifi_owner_event_t;
 
+/* Initialization-only real-radio guard. Called under the existing carrier
+ * guard; admit performs only the native owner CAS, never storage. */
+typedef enum { WIFI_PROMOTION_WAIT, WIFI_PROMOTION_INVALID,
+    WIFI_PROMOTION_CONTENDED, WIFI_PROMOTION_ADMITTED } wifi_promotion_result_t;
+typedef wifi_promotion_result_t (*wifi_promotion_guard_t)(
+    const wifi_owner_token_t *, bool (*admit)(void *), void *);
+
 #ifdef UN_ADR091_COMMAND_QUALIFICATION
 #define WIFI_QUALIFICATION_BODY_MAX 296u
 typedef struct {
@@ -63,6 +70,9 @@ typedef struct {
     wifi_tx_t *tx;
     wifi_recovery_t *recovery;
     atomic_uint control;
+    wifi_promotion_guard_t promotion_guard;
+    uint64_t promotion_wait_ms;
+    bool promotion_waiting;
     /* Producer writes only while reserved; owner reads after release.
      * The pending request is zeroed before slot reuse. */
     wifi_request_t pending;
@@ -107,6 +117,8 @@ typedef struct {
 } wifi_owner_apply_result_t;
 
 bool wifi_owner_handoff_init(wifi_owner_handoff_t *, wifi_tx_t *, wifi_recovery_t *);
+void wifi_owner_set_promotion_guard(wifi_owner_handoff_t *, wifi_promotion_guard_t);
+unsigned wifi_owner_control_snapshot(const wifi_owner_handoff_t *);
 /* True means immutable Apply is queued, NOT that the owner accepted it.
  * Canonical authorization is attempted even if the slot is busy; only its
  * guarded callback can reserve the slot. No raw payload retained. */

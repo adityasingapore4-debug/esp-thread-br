@@ -52,6 +52,8 @@ static unsigned state(const wifi_owner_handoff_t *o)
 {
     return atomic_load_explicit(&o->control, memory_order_acquire);
 }
+unsigned wifi_owner_control_snapshot(const wifi_owner_handoff_t *o)
+{ return o ? state(o) : 0u; }
 static bool exchange(wifi_owner_handoff_t *o, unsigned old, unsigned next)
 {
     return atomic_compare_exchange_strong_explicit(&o->control, &old, next,
@@ -122,6 +124,9 @@ bool wifi_owner_handoff_init(wifi_owner_handoff_t *o, wifi_tx_t *tx, wifi_recove
     atomic_init(&o->control, VACANT);
     return true;
 }
+
+void wifi_owner_set_promotion_guard(wifi_owner_handoff_t *o, wifi_promotion_guard_t guard)
+{ if (o) o->promotion_guard = guard; }
 
 typedef struct {
     wifi_owner_handoff_t *owner;
@@ -318,14 +323,26 @@ static bool mark_start(ble_carrier_lifetime_t binding, void *argument)
     (void)binding;
     return exchange(argument, READY, STARTING);
 }
+static bool promotion_cas(void *argument)
+{
+    return exchange(argument, ACTIVE | OWNER_TURN,
+                    ACTIVE | OWNER_TURN | PROMOTED);
+}
+typedef struct {
+    wifi_owner_handoff_t *owner;
+    wifi_promotion_result_t result;
+} promotion_attempt_t;
 static bool mark_promotion(ble_carrier_lifetime_t binding, void *argument)
 {
     (void)binding;
-    /* OWNER_TURN blocks new reservations but does not grant promotion.
-     * The exact carrier guard and this CAS remain the irreversible point.
-     * Earlier admitted events, close and loss must still win. */
-    return exchange(argument, ACTIVE | OWNER_TURN,
-                    ACTIVE | OWNER_TURN | PROMOTED);
+    promotion_attempt_t *attempt = argument;
+    wifi_owner_handoff_t *o = attempt->owner;
+    /* The original CAS is still the sole irreversible linearization point.
+     * The real-radio guard holds its evidence lock only around this CAS. */
+    attempt->result = o->promotion_guard ?
+        o->promotion_guard(&o->token, promotion_cas, o) :
+        (promotion_cas(o) ? WIFI_PROMOTION_ADMITTED : WIFI_PROMOTION_CONTENDED);
+    return attempt->result == WIFI_PROMOTION_ADMITTED;
 }
 
 static void latch_loss(wifi_owner_handoff_t *o)
@@ -386,6 +403,8 @@ static wifi_owner_step_t accept_apply(wifi_owner_handoff_t *o, wifi_owner_apply_
         if (out->result == WIFI_START_ACCEPTED) {
             o->binding = o->pending_binding;
             o->binding_valid = true;
+            o->promotion_waiting = false;
+            o->promotion_wait_ms = 0u;
             o->token = (wifi_owner_token_t){
                 .epoch = wifi_recovery_status(o->recovery).epoch,
                 .ticket = o->tx->ticket, .prior_generation = o->tx->generation,
@@ -827,12 +846,29 @@ static wifi_owner_step_t owner_step(wifi_owner_handoff_t *o, wifi_owner_apply_re
             release_owner_turn(o);
             return WIFI_OWNER_STEP_BLOCKED;
         }
-        ble_wifi_owner_observation_t result = ble_connection_context_wifi_owner_apply_if_current(
-            o->binding, mark_promotion, o);
+        if (!o->promotion_waiting) {
+            o->promotion_waiting = true;
+            o->promotion_wait_ms = t;
+        }
+        promotion_attempt_t attempt = {.owner=o, .result=WIFI_PROMOTION_WAIT};
+        /* Bounded evidence/admission wait, not a storage timeout. */
+        bool expired = o->promotion_guard && t >= o->promotion_wait_ms &&
+                       t-o->promotion_wait_ms >= 2000u;
+        ble_wifi_owner_observation_t result = BLE_WIFI_OWNER_UNAVAILABLE;
+        if (!expired)
+            result = ble_connection_context_wifi_owner_apply_if_current(
+                o->binding, mark_promotion, &attempt);
         if (result == BLE_WIFI_OWNER_LOST) latch_loss(o);
-        if (result != BLE_WIFI_OWNER_CURRENT) {
-            /* A failed attempt is not admission. In particular P2
-             * unavailability must not indefinitely exclude cancellation. */
+        if (attempt.result != WIFI_PROMOTION_ADMITTED) {
+            /* OWNER_TURN excludes ordinary events. Reserve failure on the
+             * same atomic word without bypassing earlier events/loss/close. */
+            if (result != BLE_WIFI_OWNER_LOST &&
+                (expired || attempt.result == WIFI_PROMOTION_INVALID) &&
+                exchange(o, ACTIVE | OWNER_TURN, ACTIVE | OWNER_TURN | OWNER_ACTION)) {
+                (void)wifi_tx_event(o->tx, WIFI_EVENT_LINK_LOST, t);
+                atomic_fetch_and_explicit(&o->control, ~(OWNER_ACTION | OWNER_TURN), memory_order_release);
+                return WIFI_OWNER_STEP_EVENT;
+            }
             release_owner_turn(o);
             return WIFI_OWNER_STEP_BLOCKED;
         }

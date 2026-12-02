@@ -35,6 +35,12 @@ static netif_ext_callback_t s_netif_observer;
 static struct netif *s_observed_netif;
 static bool s_observer_armed, s_observer_invalid;
 static uint64_t s_disconnect_sequence;
+#define OBSERVATION_MAX_GAP_US 750000u
+#define OBSERVATION_WINDOW_US 5000000u
+/* Exact-reservation evidence, accessed only under the station gate. */
+static uint64_t s_observed_since_us, s_sample_start_us, s_sample_end_us;
+static uint64_t s_final_request_us;
+static bool s_validation_published;
 static void observation_netif_changed(struct netif *netif, netif_nsc_reason_t reason,
                                       const netif_ext_callback_args_t *args)
 {
@@ -168,7 +174,9 @@ static void station_finish(void)
 static void station_cleanup(void)
 {
     station_worker_t *w=&s_worker;
-    portENTER_CRITICAL(&s_station_gate); s_observer_armed=false; portEXIT_CRITICAL(&s_station_gate);
+    portENTER_CRITICAL(&s_station_gate);
+    s_observer_armed=false; s_observer_invalid=true;
+    portEXIT_CRITICAL(&s_station_gate);
     if(w->disconnect_registered && esp_event_handler_instance_unregister(WIFI_EVENT,WIFI_EVENT_STA_DISCONNECTED,w->disconnect_handler)!=ESP_OK) w->cleanup_ok=false;
     if(w->observer_registered && esp_netif_tcpip_exec(observation_remove,NULL)!=ESP_OK) w->cleanup_ok=false;
     w->disconnect_registered=false; w->observer_registered=false;
@@ -207,6 +215,13 @@ static void station_start(void)
     memcpy(cfg.sta.password,w->candidate.secret,w->candidate.secret_len);
     cfg.sta.threshold.authmode=w->candidate.mode==1?WIFI_AUTH_WPA2_PSK:WIFI_AUTH_WPA3_PSK;
     cfg.sta.pmf_cfg.capable=true; cfg.sta.pmf_cfg.required=w->candidate.mode==2;
+    if(w->candidate.mode==2) {
+#if CONFIG_ESP_WIFI_ENABLE_WPA3_SAE
+        cfg.sta.sae_pwe_h2e=WPA3_SAE_PWE_BOTH;
+#else
+        w->failed=true; goto failed;
+#endif
+    }
     cfg.sta.failure_retry_cnt=0; w->configured=true;
     portENTER_CRITICAL(&s_station_gate); stop=s_station_stop; portEXIT_CRITICAL(&s_station_gate);
     if(stop) goto failed;
@@ -236,12 +251,29 @@ static void station_step(void)
     bool stop=s_station_stop; uint64_t disconnect_before=s_disconnect_sequence;
     portEXIT_CRITICAL(&s_station_gate);
     if(stop) { station_cleanup(); return; }
+    uint64_t sample_start=(uint64_t)esp_timer_get_time();
     wifi_ap_record_t ap={0}; live_netif_t live={0};
-    bool associated=esp_wifi_sta_get_ap_info(&ap)==ESP_OK &&
+    bool matching_ap=esp_wifi_sta_get_ap_info(&ap)==ESP_OK &&
         !memcmp(ap.ssid,w->candidate.ssid,w->candidate.ssid_len) &&
-        (w->candidate.ssid_len==32 || !ap.ssid[w->candidate.ssid_len]) &&
+        (w->candidate.ssid_len==32 || !ap.ssid[w->candidate.ssid_len]);
+#if CONFIG_UN_GATEWAY_DEV_WIFI_PERSISTENCE
+    /* Mixed-mode advertisements do not establish the selected AKM. Fail
+     * closed: require exact single-mode personal AP + configured threshold,
+     * and mandatory PMF for WPA3. No implicit mode downgrade. */
+    bool associated=matching_ap &&
+        ((w->candidate.mode==1 && ap.authmode==WIFI_AUTH_WPA2_PSK) ||
+         (w->candidate.mode==2 && ap.authmode==WIFI_AUTH_WPA3_PSK));
+    if(matching_ap && !associated) {
+        ESP_LOGW(TAG,"station security evidence unsupported or mismatched");
+        w->failed=true;
+        portENTER_CRITICAL(&s_station_gate); s_station_status.failed=true; s_observer_invalid=true; portEXIT_CRITICAL(&s_station_gate);
+        station_cleanup(); return;
+    }
+#else
+    bool associated=matching_ap &&
         ((w->candidate.mode==1 && (ap.authmode==WIFI_AUTH_WPA2_PSK || ap.authmode==WIFI_AUTH_WPA2_WPA3_PSK)) ||
          (w->candidate.mode==2 && (ap.authmode==WIFI_AUTH_WPA3_PSK || ap.authmode==WIFI_AUTH_WPA2_WPA3_PSK)));
+#endif
     bool ip_ready=associated && esp_netif_tcpip_exec(read_live_netif,&live)==ESP_OK && live.up && live.link && live.bound && live.usable;
     if(ip_ready && !w->window_started) {
         observation_start_t start={.before=disconnect_before};
@@ -250,19 +282,31 @@ static void station_step(void)
             ESP_LOGI(TAG,"station observation window started");
         }
     }
+    uint64_t sample_end=(uint64_t)esp_timer_get_time();
     portENTER_CRITICAL(&s_station_gate);
-    bool invalid=s_observer_invalid; bool maintenance=s_station_status.maintenance;
+    bool maintenance=s_station_status.maintenance;
     bool was_assoc=s_station_status.associated, was_ip=s_station_status.ip_ready;
     if(associated) s_station_status.associated=true;
-    if(ip_ready) s_station_status.ip_ready=true;
-    if(invalid || (was_assoc && !associated) || (was_ip && !ip_ready)) s_station_status.failed=true;
+    if(ip_ready && w->window_started && s_observer_armed) s_station_status.ip_ready=true;
+    if(w->window_started && !maintenance &&
+       (sample_end<sample_start || sample_end-sample_start>OBSERVATION_MAX_GAP_US ||
+        (s_sample_start_us && (sample_start<s_sample_start_us ||
+         sample_start-s_sample_start_us>OBSERVATION_MAX_GAP_US)))) s_observer_invalid=true;
+    if((was_assoc && !associated) || (was_ip && !ip_ready)) s_observer_invalid=true;
+    if(ip_ready && w->window_started && s_observer_armed && !s_observer_invalid) {
+        s_observed_since_us=w->window_us;
+        s_sample_start_us=sample_start;
+        s_sample_end_us=sample_end;
+    }
+    bool invalid=s_observer_invalid;
+    if(invalid) s_station_status.failed=true;
     portEXIT_CRITICAL(&s_station_gate);
     if(maintenance && !ip_ready && (uint64_t)esp_timer_get_time()-w->started_us>=15000000u) { w->failed=true; station_cleanup(); return; }
     if(invalid || (was_assoc && !associated) || (was_ip && !ip_ready)) {
         ESP_LOGW(TAG,"station observation invalidated"); w->failed=true; station_cleanup(); return;
     }
     if(w->window_started && !w->window_reported && (uint64_t)esp_timer_get_time()-w->window_us>=5000000u) {
-        ESP_LOGI(TAG,"station observation window completed; promotion remains disabled"); w->window_reported=true;
+        ESP_LOGI(TAG,"station observation window completed (owner admission required)"); w->window_reported=true;
     }
 }
 
@@ -387,6 +431,8 @@ static bool submit_station(real_station_token_t token,const real_station_config_
     portENTER_CRITICAL(&s_station_gate);
     if(s_station_busy || s_radio_fenced) { portEXIT_CRITICAL(&s_station_gate); return false; }
     s_station_busy=true; s_station_stop=false; s_observer_armed=false; s_observer_invalid=false;
+    s_observed_since_us=0; s_sample_start_us=0; s_sample_end_us=0;
+    s_final_request_us=0; s_validation_published=false;
     s_station_status=(real_station_status_t){.token=token,.maintenance=maintenance}; s_station_config=*config;
     portEXIT_CRITICAL(&s_station_gate);
     radio_job_t job={.station=true};
@@ -413,10 +459,72 @@ bool real_station_release_committed(void)
     return ok;
 }
 
+/* Lock order: carrier/P2 -> station gate -> native owner CAS.
+ * Worker and netif/event callbacks take only the station gate. No live SDK,
+ * TCP/IP, BLE/P2 or storage calls under this lock. The completion reservation
+ * does not grant persistence authority. */
+static bool evidence_identity(real_station_token_t token)
+{
+    return s_station_busy && !s_station_status.maintenance &&
+           same_station(token,s_station_status.token) && !s_station_stop &&
+           !s_radio_fenced && !s_station_status.failed && !s_station_status.finished &&
+           s_observer_armed && !s_observer_invalid && s_station_status.ip_ready;
+}
+static bool evidence_fresh(uint64_t now_us)
+{
+    return s_sample_end_us && now_us>=s_sample_end_us &&
+           now_us-s_sample_end_us<=OBSERVATION_MAX_GAP_US;
+}
+bool real_station_publish_validation(real_station_token_t token, uint64_t stable_ms,
+    uint64_t started_ms, bool (*publish)(void *), void *arg)
+{
+    if(!publish) return false;
+    uint64_t t=(uint64_t)esp_timer_get_time();
+    portENTER_CRITICAL(&s_station_gate);
+    bool ok=evidence_identity(token) && evidence_fresh(t) &&
+        s_observed_since_us && s_sample_start_us>=s_observed_since_us &&
+        s_sample_start_us-s_observed_since_us>=OBSERVATION_WINDOW_US &&
+        s_sample_start_us/1000u>=stable_ms && s_sample_start_us/1000u-stable_ms>=5000u &&
+        t/1000u>=started_ms && t/1000u-started_ms<45000u;
+    if(ok && publish(arg)) s_validation_published=true;
+    else ok=false;
+    portEXIT_CRITICAL(&s_station_gate);
+    return ok;
+}
+real_promotion_result_t real_station_guard_promotion(real_station_token_t token,
+    bool (*admit)(void *), void *arg)
+{
+    if(!admit) return REAL_PROMOTION_INVALID;
+    uint64_t t=(uint64_t)esp_timer_get_time();
+    real_promotion_result_t result=REAL_PROMOTION_WAIT;
+    portENTER_CRITICAL(&s_station_gate);
+    if(!evidence_identity(token) || !s_validation_published || !s_sample_end_us)
+        result=REAL_PROMOTION_INVALID;
+    else if(t>=s_sample_end_us && !evidence_fresh(t)) {
+        s_observer_invalid=true; result=REAL_PROMOTION_INVALID;
+    } else if(!s_final_request_us) {
+        /* Require a new live sample started after owner consideration. */
+        s_final_request_us=t ? t : 1u;
+    } else if(evidence_fresh(t) && s_sample_start_us>=s_final_request_us) {
+        /* The existing owner CAS is the sole irreversible point. Negative
+         * observations serialize against it on this station gate. */
+        result=admit(arg) ? REAL_PROMOTION_ADMITTED : REAL_PROMOTION_CONTENDED;
+    }
+    portEXIT_CRITICAL(&s_station_gate);
+    return result;
+}
 bool real_station_status(real_station_status_t *out)
 {
     if(!out) return false;
-    portENTER_CRITICAL(&s_station_gate); bool busy=s_station_busy; if(busy) { *out=s_station_status; out->failed |= s_observer_invalid || s_station_stop; } portEXIT_CRITICAL(&s_station_gate);
+    uint64_t t=(uint64_t)esp_timer_get_time();
+    portENTER_CRITICAL(&s_station_gate);
+    bool busy=s_station_busy;
+    if(busy) {
+        if(!s_station_status.maintenance && s_observer_armed && s_sample_end_us &&
+           t>=s_sample_end_us && !evidence_fresh(t)) s_observer_invalid=true;
+        *out=s_station_status; out->failed |= s_observer_invalid || s_station_stop;
+    }
+    portEXIT_CRITICAL(&s_station_gate);
     return busy;
 }
 bool real_station_promote(real_station_token_t token)
