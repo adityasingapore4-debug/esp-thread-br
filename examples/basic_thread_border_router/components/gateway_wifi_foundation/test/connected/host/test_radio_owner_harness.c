@@ -38,5 +38,16 @@ int main(void){
  r.tx.state=WIFI_TX_CANCELLED; int stopped=stops; real_station_poll(&r); assert(stops==stopped);
  active=false;st.ip_ready=false;st.finished=true;st.cleanup_ok=true;now=100;real_station_poll(&r);assert(r.reconnect_at>now);int before=committed_submits;real_station_poll(&r);assert(committed_submits==before);now=r.reconnect_at;real_station_poll(&r);assert(committed_submits==before+1);
  active=true;r.tx.state=WIFI_TX_CONNECTING;st.finished=true;st.cleanup_ok=false;real_station_poll(&r);assert(last_event==WIFI_EVENT_LINK_LOST && candidate_submits==1);
+ /* No committed record: failed candidate is cleaned, released, and a fresh
+  * transaction in the same carrier can dispatch to the radio. */
+ r=fixture(); r.tx.generation=0; r.tx.state=WIFI_TX_ROLLBACK;
+ r.radio_dispatched=true; r.radio_token=tok; r.restoring=false;
+ occupied=true; memset(&st,0,sizeof(st)); st.token=tok; st.finished=true; st.cleanup_ok=true;
+ int prior_events=events; real_station_poll(&r);
+ assert(!occupied && events==prior_events+1 && last_event==WIFI_EVENT_ROLLBACK_SUCCESS);
+ r.tx.state=WIFI_TX_FAILED; real_station_poll(&r); active=false; real_station_poll(&r);
+ active=true; tok.ticket++; tok.id[0]++; r.tx.state=WIFI_TX_CONNECTING;
+ int before_candidate=candidate_submits; real_station_poll(&r);
+ assert(candidate_submits==before_candidate+1 && occupied && st.token.ticket==tok.ticket);
  puts("real owner radio arbitration tests passed");return 0;
 }

@@ -116,11 +116,23 @@ static bool ingress(uint16_t conn,uint8_t *frame,uint16_t len,void *arg)
     /* Transport admission, before any ticket capture or Admin consumption.
      * A full credit budget is an ATT-level rejection, not an authorized
      * business BUSY. Owner-level BUSY still consumes the valid Admin grant. */
-    if (r->reply_credits_used >= REPLY_QUEUE_DEPTH) return false;
+    if (r->reply_credits_used >= REPLY_QUEUE_DEPTH) {
+        if (parsed.payload_len >= 2u && parsed.payload[1] == 3u)
+            ESP_LOGW(TAG,"apply ingress req=%u rejected=reply_credits credits=%u",
+                     (unsigned)parsed.request_id,r->reply_credits_used);
+        return false;
+    }
     ++r->reply_credits_used;
     wifi_qualification_reply_t reply;
     wifi_qualification_submit_t result =
         wifi_qualification_apply(&r->owner,conn,frame,len,&reply);
+    if (parsed.payload_len >= 2u && parsed.payload[1] == 3u) {
+        unsigned owner_control=atomic_load_explicit(&r->owner.control,memory_order_acquire);
+        ESP_LOGI(TAG,"apply ingress req=%u outcome=%u control=%u ore_class=%u ore_domain=%u ore_code=%u credits=%u",
+                 (unsigned)parsed.request_id,(unsigned)result,owner_control,
+                 (unsigned)reply.result.result_class,(unsigned)reply.result.domain,
+                 (unsigned)reply.result.code,r->reply_credits_used);
+    }
     if (result == WIFI_QUALIFICATION_QUEUED) return true;
     bool sent = result == WIFI_QUALIFICATION_REPLY_READY &&
         wifi_qualification_reply_submit(&reply);
@@ -365,6 +377,13 @@ static void owner_task(void *arg)
 #endif
         wifi_qualification_reply_t reply;
         wifi_owner_step_t step = wifi_qualification_step(&r->owner,&reply);
+        if (step == WIFI_OWNER_STEP_APPLY) {
+            ESP_LOGI(TAG,"apply owner req=%u ore_class=%u ore_domain=%u ore_code=%u tx_state=%u scan_running=%u recovery=%u",
+                     (unsigned)reply.request_id,(unsigned)reply.result.result_class,
+                     (unsigned)reply.result.domain,(unsigned)reply.result.code,
+                     (unsigned)r->tx.state,(unsigned)r->owner.scan.running,
+                     (unsigned)r->recovery.state);
+        }
         if (step != WIFI_OWNER_STEP_IDLE && step != WIFI_OWNER_STEP_BLOCKED)
             BLE_STACK_DIAG("gateway_owner_step", "gateway_owner");
         publish_reply(r,step,&reply);

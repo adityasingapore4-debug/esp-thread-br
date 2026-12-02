@@ -349,6 +349,24 @@ static void expect_failure(const wifi_owner_local_reply_t *r,uint8_t domain,uint
     assert(r->result.result_class == OPERATION_RESULT_CLASS_TERMINAL_FAILURE &&
            r->result.domain == domain && r->result.code == code && !r->body_length);
 }
+static void test_repeat_after_failed_apply_and_scan(void)
+{
+    fixture_t f; init(&f);
+    wifi_owner_token_t first = start(&f,1);
+    ++f.disk.time; event(&f,first,WIFI_EVENT_LINK_LOST);
+    assert(f.tx.state == WIFI_TX_ROLLBACK);
+    ++f.disk.time; event(&f,first,WIFI_EVENT_ROLLBACK_SUCCESS);
+    assert(f.tx.state == WIFI_TX_FAILED);
+    assert(wifi_owner_handoff_step(&f.owner,NULL) == WIFI_OWNER_STEP_IDLE);
+    wifi_owner_local_reply_t scan = local_call(&f,2,0);
+    expect_success(&scan,2,8,1);
+    wifi_owner_scan_token_t job;
+    assert(wifi_owner_scan_job(&f.owner,&job));
+    assert(wifi_owner_scan_complete(&f.owner,job,true,NULL,0,false));
+    wifi_owner_token_t second = start(&f,2);
+    assert(second.ticket != first.ticket && f.tx.state == WIFI_TX_CONNECTING);
+    assert(consumed == 2u && !f.disk.writes);
+}
 static void test_local_scan(void)
 {
     fixture_t f; init(&f);
@@ -487,6 +505,7 @@ int main(void)
 {
 #ifdef UN_ADR091_COMMAND_QUALIFICATION
     test_local_scan();
+    test_repeat_after_failed_apply_and_scan();
     test_local_cancel();
     test_owner_turn_local();
 #endif
