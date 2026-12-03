@@ -15,6 +15,16 @@ if(UN_GATEWAY_WIFI_BLE_QUALIFY)
                             UN_ADR091_PHYSICAL_BLE_QUALIFICATION=1)
 endif()
 
+# Explicit development-only R1 authorization diagnostics. Default builds do
+# not compile the diagnostic logging paths.
+option(UN_GATEWAY_AUTH_DIAGNOSTICS "Development Wi-Fi authorization diagnostics" OFF)
+if(UN_GATEWAY_AUTH_DIAGNOSTICS)
+    if(NOT UN_GATEWAY_WIFI_BLE_QUALIFY)
+        message(FATAL_ERROR "Authorization diagnostics require the development Wi-Fi profile")
+    endif()
+    add_compile_definitions(UN_ADR091_AUTH_DIAGNOSTICS=1)
+endif()
+
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/universal_node_firmware.cmake")
 
 set(EXTRA_COMPONENT_DIRS
