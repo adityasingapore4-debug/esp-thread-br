@@ -41,6 +41,71 @@ static uint64_t s_disconnect_sequence;
 static uint64_t s_observed_since_us, s_sample_start_us, s_sample_end_us;
 static uint64_t s_final_request_us;
 static bool s_validation_published;
+#ifdef UN_ADR091_WIFI_TRANSITION_QUALIFY
+#if !CONFIG_UN_GATEWAY_DEV_WIFI_PERSISTENCE || !defined(UN_ADR091_WIFI_SECURITY_DIAGNOSTICS)
+#error "Transition evidence qualification requires persistent development diagnostics"
+#endif
+/* ADR-091 Addendum 02: observed security evidence, not an SDK event-drain
+ * guarantee. All state accesses in the worker and callbacks are serialized
+ * on s_station_gate. No callback pointer or password is retained. */
+typedef struct {
+    bool open, seen, invalid, required;
+    uint8_t ssid[32], ssid_len, bssid[6];
+    uint16_t aid;
+    wifi_auth_mode_t authmode;
+} station_security_evidence_t;
+typedef enum {
+    SECURITY_PENDING, SECURITY_MATCH, SECURITY_REJECT
+} station_security_result_t;
+static void security_evidence_begin(station_security_evidence_t *e)
+{
+    memset(e,0,sizeof(*e));
+    e->open=true;
+}
+static void security_evidence_close(station_security_evidence_t *e)
+{
+    memset(e,0,sizeof(*e));
+}
+static void security_evidence_disconnect(station_security_evidence_t *e)
+{
+    if(e->open) e->invalid=true;
+}
+static void security_evidence_connected(station_security_evidence_t *e,
+                                        const wifi_event_sta_connected_t *event)
+{
+    if(!e->open || e->invalid) return;
+    if(e->seen || !event || !event->ssid_len ||
+       event->ssid_len>sizeof(e->ssid) || !event->aid) {
+        e->invalid=true;
+        return;
+    }
+    e->seen=true;
+    e->ssid_len=event->ssid_len;
+    memcpy(e->ssid,event->ssid,event->ssid_len);
+    memcpy(e->bssid,event->bssid,sizeof(e->bssid));
+    e->aid=event->aid;
+    e->authmode=event->authmode;
+}
+/* Only the WPA3 + transition case uses this evidence; never infer the
+ * negotiated method from an advertised AP authmode. A sample cannot use
+ * a connected event received after sampling began. */
+static station_security_result_t security_evidence_sample(
+    const station_security_evidence_t *e, bool seen_before,
+    bool matching_ap, const wifi_ap_record_t *ap, bool aid_ok, uint16_t aid,
+    const uint8_t *ssid, uint8_t ssid_len, uint8_t mode)
+{
+    if(!e->open || e->invalid || !matching_ap || !ap ||
+       mode!=2 || ap->authmode!=WIFI_AUTH_WPA2_WPA3_PSK)
+        return SECURITY_REJECT;
+    if(!seen_before || !e->seen) return SECURITY_PENDING;
+    if(!aid_ok || !aid || aid!=e->aid || e->authmode!=WIFI_AUTH_WPA3_PSK ||
+       e->ssid_len!=ssid_len || memcmp(e->ssid,ssid,ssid_len) ||
+       memcmp(e->bssid,ap->bssid,sizeof(e->bssid)))
+        return SECURITY_REJECT;
+    return SECURITY_MATCH;
+}
+static station_security_evidence_t s_security;
+#endif
 static void observation_netif_changed(struct netif *netif, netif_nsc_reason_t reason,
                                       const netif_ext_callback_args_t *args)
 {
@@ -58,6 +123,10 @@ static void observation_disconnect(void *arg, esp_event_base_t base, int32_t id,
     (void)arg; (void)base; (void)id; (void)data;
     portENTER_CRITICAL(&s_station_gate);
     if (s_disconnect_sequence != UINT64_MAX) ++s_disconnect_sequence;
+#ifdef UN_ADR091_WIFI_TRANSITION_QUALIFY
+    security_evidence_disconnect(&s_security);
+    if(s_security.required && s_security.invalid) s_observer_invalid=true;
+#endif
     if (s_observer_armed) s_observer_invalid=true;
     portEXIT_CRITICAL(&s_station_gate);
 }
@@ -70,6 +139,12 @@ static void security_diagnostic_connected(void *arg, esp_event_base_t base,
 {
     (void)arg; (void)base; (void)id;
     const wifi_event_sta_connected_t *event=data;
+#ifdef UN_ADR091_WIFI_TRANSITION_QUALIFY
+    portENTER_CRITICAL(&s_station_gate);
+    security_evidence_connected(&s_security,event);
+    if(s_security.required && s_security.invalid) s_observer_invalid=true;
+    portEXIT_CRITICAL(&s_station_gate);
+#endif
     if(event) ESP_LOGI(TAG,"R5 connected sdk_authmode=%u",(unsigned)event->authmode);
 }
 #endif
@@ -136,7 +211,11 @@ static esp_err_t observation_begin(void *arg)
     if (read_live_netif(&live)!=ESP_OK || !live.up || !live.link || !live.bound || !live.usable)
         return ESP_FAIL;
     portENTER_CRITICAL(&s_station_gate);
-    if (s_disconnect_sequence==start->before && s_disconnect_sequence!=UINT64_MAX) {
+    if (s_disconnect_sequence==start->before && s_disconnect_sequence!=UINT64_MAX
+#ifdef UN_ADR091_WIFI_TRANSITION_QUALIFY
+        && (!s_security.required || (s_security.open && s_security.seen && !s_security.invalid))
+#endif
+    ) {
         s_observer_invalid=false;
         s_observer_armed=true;
         start->armed=true;
@@ -191,6 +270,9 @@ static void station_cleanup(void)
     station_worker_t *w=&s_worker;
     portENTER_CRITICAL(&s_station_gate);
     s_observer_armed=false; s_observer_invalid=true;
+#ifdef UN_ADR091_WIFI_TRANSITION_QUALIFY
+    security_evidence_close(&s_security);
+#endif
     portEXIT_CRITICAL(&s_station_gate);
     if(w->disconnect_registered && esp_event_handler_instance_unregister(WIFI_EVENT,WIFI_EVENT_STA_DISCONNECTED,w->disconnect_handler)!=ESP_OK) w->cleanup_ok=false;
     if(w->observer_registered && esp_netif_tcpip_exec(observation_remove,NULL)!=ESP_OK) w->cleanup_ok=false;
@@ -247,6 +329,11 @@ static void station_start(void)
 #ifdef UN_ADR091_WIFI_SECURITY_DIAGNOSTICS
     ESP_LOGI(TAG,"R5 request mode=%u",(unsigned)w->candidate.mode);
 #endif
+#ifdef UN_ADR091_WIFI_TRANSITION_QUALIFY
+    portENTER_CRITICAL(&s_station_gate);
+    security_evidence_begin(&s_security);
+    portEXIT_CRITICAL(&s_station_gate);
+#endif
     if(esp_wifi_connect()!=ESP_OK) { w->failed=true; goto failed; }
     wipe(&old,sizeof(old));
     w->phase=STATION_OBSERVE; w->started_us=(uint64_t)esp_timer_get_time();
@@ -267,6 +354,9 @@ static void station_step(void)
     }
     portENTER_CRITICAL(&s_station_gate);
     bool stop=s_station_stop; uint64_t disconnect_before=s_disconnect_sequence;
+#ifdef UN_ADR091_WIFI_TRANSITION_QUALIFY
+    bool security_seen_before=s_security.seen;
+#endif
     portEXIT_CRITICAL(&s_station_gate);
     if(stop) { station_cleanup(); return; }
     uint64_t sample_start=(uint64_t)esp_timer_get_time();
@@ -288,7 +378,32 @@ static void station_step(void)
     bool associated=matching_ap &&
         ((w->candidate.mode==1 && ap.authmode==WIFI_AUTH_WPA2_PSK) ||
          (w->candidate.mode==2 && ap.authmode==WIFI_AUTH_WPA3_PSK));
-    if(matching_ap && !associated) {
+    bool security_pending=false;
+#ifdef UN_ADR091_WIFI_TRANSITION_QUALIFY
+    /* Configuration independently requires the WPA3 threshold, enabled SAE
+     * and PMF. The additional event/live-AID check is fail-closed and is
+     * used for transition APs only. Neither the event nor AID is a unique
+     * SDK attempt token; this is observed evidence within Addendum 02. */
+    uint16_t security_aid=0;
+    bool security_aid_ok=matching_ap && w->candidate.mode==2 &&
+        esp_wifi_sta_get_aid(&security_aid)==ESP_OK;
+    portENTER_CRITICAL(&s_station_gate);
+    if(matching_ap && w->candidate.mode==2 && ap.authmode==WIFI_AUTH_WPA2_WPA3_PSK) {
+        if(!s_security.required && s_station_status.associated) s_security.invalid=true;
+        s_security.required=true;
+    }
+    if(s_security.required) {
+        station_security_result_t sr=security_evidence_sample(&s_security,security_seen_before,
+            matching_ap,&ap,security_aid_ok,security_aid,w->candidate.ssid,
+            w->candidate.ssid_len,w->candidate.mode);
+        associated=sr==SECURITY_MATCH && disconnect_before==s_disconnect_sequence;
+        security_pending=sr==SECURITY_PENDING && !s_station_status.associated &&
+            disconnect_before==s_disconnect_sequence;
+        if(!associated && !security_pending) s_observer_invalid=true;
+    }
+    portEXIT_CRITICAL(&s_station_gate);
+#endif
+    if(matching_ap && !associated && !security_pending) {
         ESP_LOGW(TAG,"station security evidence unsupported or mismatched");
         w->failed=true;
         portENTER_CRITICAL(&s_station_gate); s_station_status.failed=true; s_observer_invalid=true; portEXIT_CRITICAL(&s_station_gate);
@@ -309,6 +424,19 @@ static void station_step(void)
     }
     uint64_t sample_end=(uint64_t)esp_timer_get_time();
     portENTER_CRITICAL(&s_station_gate);
+#ifdef UN_ADR091_WIFI_TRANSITION_QUALIFY
+    /* Recheck under the same gate that publishes the sample. A callback
+     * racing the AP/AID/IP observations cannot publish stale evidence. */
+    if(s_security.required && (associated || ip_ready) &&
+       (disconnect_before!=s_disconnect_sequence ||
+        security_evidence_sample(&s_security,security_seen_before,matching_ap,&ap,
+            security_aid_ok,security_aid,w->candidate.ssid,
+            w->candidate.ssid_len,w->candidate.mode)!=SECURITY_MATCH)) {
+        associated=false;
+        ip_ready=false;
+        s_observer_invalid=true;
+    }
+#endif
     bool maintenance=s_station_status.maintenance;
     bool was_assoc=s_station_status.associated, was_ip=s_station_status.ip_ready;
     if(associated) s_station_status.associated=true;
@@ -434,6 +562,9 @@ bool real_scan_start(void)
     esp_err_t diag_err=esp_event_handler_register(WIFI_EVENT,WIFI_EVENT_STA_CONNECTED,
                                                    security_diagnostic_connected,NULL);
     ESP_LOGI(TAG,"R5 connected observer result=%d",(int)diag_err);
+#ifdef UN_ADR091_WIFI_TRANSITION_QUALIFY
+    if(diag_err!=ESP_OK) return false;
+#endif
 #endif
     s_jobs=xQueueCreate(1u,sizeof(radio_job_t));
     s_results=xQueueCreate(1u,sizeof(real_scan_result_t));

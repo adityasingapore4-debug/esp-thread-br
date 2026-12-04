@@ -34,6 +34,16 @@ if(UN_GATEWAY_WIFI_SECURITY_DIAGNOSTICS)
     add_compile_definitions(UN_ADR091_WIFI_SECURITY_DIAGNOSTICS=1)
 endif()
 
+# Explicit development qualification of WPA3 transition evidence. The
+# default gate remains unchanged until the evidence path is accepted.
+option(UN_GATEWAY_WIFI_TRANSITION_QUALIFY "Development WPA3 transition evidence qualification" OFF)
+if(UN_GATEWAY_WIFI_TRANSITION_QUALIFY)
+    if(NOT UN_GATEWAY_WIFI_SECURITY_DIAGNOSTICS)
+        message(FATAL_ERROR "Transition qualification requires explicit security diagnostics")
+    endif()
+    add_compile_definitions(UN_ADR091_WIFI_TRANSITION_QUALIFY=1)
+endif()
+
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/universal_node_firmware.cmake")
 
 set(EXTRA_COMPONENT_DIRS
