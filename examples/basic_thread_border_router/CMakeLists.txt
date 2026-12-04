@@ -25,6 +25,15 @@ if(UN_GATEWAY_AUTH_DIAGNOSTICS)
     add_compile_definitions(UN_ADR091_AUTH_DIAGNOSTICS=1)
 endif()
 
+# R5 observes SDK security event semantics only; never grants authority.
+option(UN_GATEWAY_WIFI_SECURITY_DIAGNOSTICS "Development Wi-Fi security event diagnostics" OFF)
+if(UN_GATEWAY_WIFI_SECURITY_DIAGNOSTICS)
+    if(NOT UN_GATEWAY_WIFI_BLE_QUALIFY)
+        message(FATAL_ERROR "Security diagnostics require the development Wi-Fi profile")
+    endif()
+    add_compile_definitions(UN_ADR091_WIFI_SECURITY_DIAGNOSTICS=1)
+endif()
+
 include("${CMAKE_CURRENT_LIST_DIR}/cmake/universal_node_firmware.cmake")
 
 set(EXTRA_COMPONENT_DIRS
@@ -115,6 +124,10 @@ if(UN_GATEWAY_WIFI_BLE_QUALIFY AND NOT CONFIG_UN_GATEWAY_DEV_WIFI_BLE_QUALIFICAT
 endif()
 if(CONFIG_UN_GATEWAY_DEV_WIFI_BLE_QUALIFICATION AND NOT UN_GATEWAY_WIFI_BLE_QUALIFY)
     message(FATAL_ERROR "Physical BLE qualification requires build-wide -DUN_GATEWAY_WIFI_BLE_QUALIFY=ON")
+endif()
+
+if(UN_GATEWAY_WIFI_SECURITY_DIAGNOSTICS AND NOT CONFIG_UN_GATEWAY_DEV_WIFI_PERSISTENCE)
+    message(FATAL_ERROR "Security diagnostics require the development persistent Wi-Fi profile")
 endif()
 
 # ESP-IDF's Border Router OpenThread archive references the managed mDNS

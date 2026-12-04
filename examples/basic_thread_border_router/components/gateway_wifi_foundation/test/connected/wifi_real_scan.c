@@ -61,6 +61,18 @@ static void observation_disconnect(void *arg, esp_event_base_t base, int32_t id,
     if (s_observer_armed) s_observer_invalid=true;
     portEXIT_CRITICAL(&s_station_gate);
 }
+#ifdef UN_ADR091_WIFI_SECURITY_DIAGNOSTICS
+/* Diagnostic-only event. No attempt authority is inferred from this callback:
+ * the SDK event can be delayed, and its authmode semantics require HIL.
+ * No identifiers, credentials or raw IEs are logged. */
+static void security_diagnostic_connected(void *arg, esp_event_base_t base,
+                                          int32_t id, void *data)
+{
+    (void)arg; (void)base; (void)id;
+    const wifi_event_sta_connected_t *event=data;
+    if(event) ESP_LOGI(TAG,"R5 connected sdk_authmode=%u",(unsigned)event->authmode);
+}
+#endif
 static esp_err_t observation_register(void *unused)
 {
     (void)unused;
@@ -142,6 +154,9 @@ typedef struct {
     bool disconnect_registered, window_started, window_reported;
     uint64_t window_us, disconnect_deadline, started_us;
     esp_event_handler_instance_t disconnect_handler;
+#ifdef UN_ADR091_WIFI_SECURITY_DIAGNOSTICS
+    bool security_diag_reported;
+#endif
 } station_worker_t;
 static station_worker_t s_worker;
 
@@ -229,6 +244,9 @@ static void station_start(void)
     wipe(&cfg,sizeof(cfg)); wipe(w->candidate.secret,sizeof(w->candidate.secret));
     portENTER_CRITICAL(&s_station_gate); stop=s_station_stop; portEXIT_CRITICAL(&s_station_gate);
     if(stop) goto failed;
+#ifdef UN_ADR091_WIFI_SECURITY_DIAGNOSTICS
+    ESP_LOGI(TAG,"R5 request mode=%u",(unsigned)w->candidate.mode);
+#endif
     if(esp_wifi_connect()!=ESP_OK) { w->failed=true; goto failed; }
     wipe(&old,sizeof(old));
     w->phase=STATION_OBSERVE; w->started_us=(uint64_t)esp_timer_get_time();
@@ -256,6 +274,13 @@ static void station_step(void)
     bool matching_ap=esp_wifi_sta_get_ap_info(&ap)==ESP_OK &&
         !memcmp(ap.ssid,w->candidate.ssid,w->candidate.ssid_len) &&
         (w->candidate.ssid_len==32 || !ap.ssid[w->candidate.ssid_len]);
+#ifdef UN_ADR091_WIFI_SECURITY_DIAGNOSTICS
+    if(matching_ap && !w->security_diag_reported) {
+        w->security_diag_reported=true;
+        ESP_LOGI(TAG,"R5 ap requested=%u sdk_authmode=%u",
+                 (unsigned)w->candidate.mode,(unsigned)ap.authmode);
+    }
+#endif
 #if CONFIG_UN_GATEWAY_DEV_WIFI_PERSISTENCE
     /* Mixed-mode advertisements do not establish the selected AKM. Fail
      * closed: require exact single-mode personal AP + configured threshold,
@@ -403,6 +428,13 @@ bool real_scan_start(void)
     if(err==ESP_OK) err=esp_wifi_set_mode(WIFI_MODE_STA);
     if(err==ESP_OK) err=esp_wifi_start();
     if(err!=ESP_OK) { ESP_LOGE(TAG,"Wi-Fi startup failed: %s",esp_err_to_name(err)); return false; }
+#ifdef UN_ADR091_WIFI_SECURITY_DIAGNOSTICS
+    /* Process-lifetime observer; registration failure affects diagnostics
+     * only. No station attempt has been submitted at this point. */
+    esp_err_t diag_err=esp_event_handler_register(WIFI_EVENT,WIFI_EVENT_STA_CONNECTED,
+                                                   security_diagnostic_connected,NULL);
+    ESP_LOGI(TAG,"R5 connected observer result=%d",(int)diag_err);
+#endif
     s_jobs=xQueueCreate(1u,sizeof(radio_job_t));
     s_results=xQueueCreate(1u,sizeof(real_scan_result_t));
     if(!s_jobs || !s_results) return false;
