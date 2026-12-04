@@ -403,6 +403,8 @@ static void station_step(void)
     unsigned security_mask=0;
     unsigned security_result=0;
     bool security_log=false;
+    unsigned event_aid_prefix=0, live_aid_prefix=0;
+    bool aid_payload_equal=false, aid_payload_valid=false;
     portENTER_CRITICAL(&s_station_gate);
     if(matching_ap && w->candidate.mode==2 && ap.authmode==WIFI_AUTH_WPA2_WPA3_PSK) {
         if(!s_security.required && s_station_status.associated) s_security.invalid=true;
@@ -427,7 +429,21 @@ static void station_step(void)
             if(!matching_ap) security_mask|=1u<<4;
             if(!security_aid_ok) security_mask|=1u<<5;
             if(!security_aid) security_mask|=1u<<6;
-            if(security_aid!=s_security.aid) security_mask|=1u<<7;
+            if(security_aid!=s_security.aid) {
+                security_mask|=1u<<7;
+                /* Report representation only, never the identifier itself.
+                 * Conventional 802.11 association response encodes AID in
+                 * bits 0..13, with bits 14..15 both set. Do not normalize
+                 * the actual evidence comparison until HIL establishes
+                 * how these two SDK interfaces represent the field. */
+                event_aid_prefix=(unsigned)(s_security.aid>>14);
+                live_aid_prefix=(unsigned)(security_aid>>14);
+                unsigned event_payload=s_security.aid&0x3fffu;
+                unsigned live_payload=security_aid&0x3fffu;
+                aid_payload_equal=event_payload==live_payload;
+                aid_payload_valid=event_payload>=1u && event_payload<=2007u &&
+                    live_payload>=1u && live_payload<=2007u;
+            }
             if(s_security.authmode!=WIFI_AUTH_WPA3_PSK) security_mask|=1u<<8;
             if(s_security.ssid_len!=w->candidate.ssid_len) security_mask|=1u<<9;
             if(memcmp(s_security.ssid,w->candidate.ssid,w->candidate.ssid_len)) security_mask|=1u<<10;
@@ -437,9 +453,14 @@ static void station_step(void)
         }
     }
     portEXIT_CRITICAL(&s_station_gate);
-    if(security_log)
+    if(security_log) {
         ESP_LOGW(TAG,"R5 correlation reject result=%u mask=0x%04x aid_rc=%d",
                  security_result,security_mask,(int)security_aid_result);
+        if(security_mask&(1u<<7))
+            ESP_LOGI(TAG,"R5 aid_format event_prefix=%u live_prefix=%u payload_equal=%u payload_valid=%u",
+                event_aid_prefix,live_aid_prefix,(unsigned)aid_payload_equal,
+                (unsigned)aid_payload_valid);
+    }
 #endif
     if(matching_ap && !associated && !security_pending) {
         ESP_LOGW(TAG,"station security evidence unsupported or mismatched");
