@@ -124,11 +124,15 @@ static void observation_disconnect(void *arg, esp_event_base_t base, int32_t id,
     portENTER_CRITICAL(&s_station_gate);
     if (s_disconnect_sequence != UINT64_MAX) ++s_disconnect_sequence;
 #ifdef UN_ADR091_WIFI_TRANSITION_QUALIFY
+    bool security_open=s_security.open;
     security_evidence_disconnect(&s_security);
     if(s_security.required && s_security.invalid) s_observer_invalid=true;
 #endif
     if (s_observer_armed) s_observer_invalid=true;
     portEXIT_CRITICAL(&s_station_gate);
+#ifdef UN_ADR091_WIFI_TRANSITION_QUALIFY
+    if(security_open) ESP_LOGI(TAG,"R5 correlation disconnect open=1");
+#endif
 }
 #ifdef UN_ADR091_WIFI_SECURITY_DIAGNOSTICS
 /* Diagnostic-only event. No attempt authority is inferred from this callback:
@@ -141,9 +145,15 @@ static void security_diagnostic_connected(void *arg, esp_event_base_t base,
     const wifi_event_sta_connected_t *event=data;
 #ifdef UN_ADR091_WIFI_TRANSITION_QUALIFY
     portENTER_CRITICAL(&s_station_gate);
+    bool open=s_security.open, seen=s_security.seen, invalid=s_security.invalid;
     security_evidence_connected(&s_security,event);
     if(s_security.required && s_security.invalid) s_observer_invalid=true;
+    bool captured=s_security.seen, rejected=s_security.invalid;
     portEXIT_CRITICAL(&s_station_gate);
+    ESP_LOGI(TAG,"R5 correlation event open=%u seen_before=%u invalid_before=%u valid_len=%u aid_nonzero=%u captured=%u invalid_after=%u",
+        (unsigned)open,(unsigned)seen,(unsigned)invalid,
+        (unsigned)(event && event->ssid_len && event->ssid_len<=32),
+        (unsigned)(event && event->aid!=0),(unsigned)captured,(unsigned)rejected);
 #endif
     if(event) ESP_LOGI(TAG,"R5 connected sdk_authmode=%u",(unsigned)event->authmode);
 }
@@ -385,8 +395,14 @@ static void station_step(void)
      * used for transition APs only. Neither the event nor AID is a unique
      * SDK attempt token; this is observed evidence within Addendum 02. */
     uint16_t security_aid=0;
-    bool security_aid_ok=matching_ap && w->candidate.mode==2 &&
-        esp_wifi_sta_get_aid(&security_aid)==ESP_OK;
+    esp_err_t security_aid_result=ESP_ERR_INVALID_STATE;
+    if(matching_ap && w->candidate.mode==2)
+        security_aid_result=esp_wifi_sta_get_aid(&security_aid);
+    bool security_aid_ok=security_aid_result==ESP_OK;
+    /* Diagnostic snapshot only: no raw identifiers or credentials. */
+    unsigned security_mask=0;
+    unsigned security_result=0;
+    bool security_log=false;
     portENTER_CRITICAL(&s_station_gate);
     if(matching_ap && w->candidate.mode==2 && ap.authmode==WIFI_AUTH_WPA2_WPA3_PSK) {
         if(!s_security.required && s_station_status.associated) s_security.invalid=true;
@@ -399,9 +415,31 @@ static void station_step(void)
         associated=sr==SECURITY_MATCH && disconnect_before==s_disconnect_sequence;
         security_pending=sr==SECURITY_PENDING && !s_station_status.associated &&
             disconnect_before==s_disconnect_sequence;
-        if(!associated && !security_pending) s_observer_invalid=true;
+        if(!associated && !security_pending) {
+            s_observer_invalid=true;
+            security_log=true;
+            security_result=(unsigned)sr;
+            /* Set bits denote an absent, invalid or mismatched input. */
+            if(!s_security.open) security_mask|=1u<<0;
+            if(s_security.invalid) security_mask|=1u<<1;
+            if(!security_seen_before) security_mask|=1u<<2;
+            if(!s_security.seen) security_mask|=1u<<3;
+            if(!matching_ap) security_mask|=1u<<4;
+            if(!security_aid_ok) security_mask|=1u<<5;
+            if(!security_aid) security_mask|=1u<<6;
+            if(security_aid!=s_security.aid) security_mask|=1u<<7;
+            if(s_security.authmode!=WIFI_AUTH_WPA3_PSK) security_mask|=1u<<8;
+            if(s_security.ssid_len!=w->candidate.ssid_len) security_mask|=1u<<9;
+            if(memcmp(s_security.ssid,w->candidate.ssid,w->candidate.ssid_len)) security_mask|=1u<<10;
+            if(memcmp(s_security.bssid,ap.bssid,sizeof(s_security.bssid))) security_mask|=1u<<11;
+            if(disconnect_before!=s_disconnect_sequence) security_mask|=1u<<12;
+            if(w->candidate.mode!=2 || ap.authmode!=WIFI_AUTH_WPA2_WPA3_PSK) security_mask|=1u<<13;
+        }
     }
     portEXIT_CRITICAL(&s_station_gate);
+    if(security_log)
+        ESP_LOGW(TAG,"R5 correlation reject result=%u mask=0x%04x aid_rc=%d",
+                 security_result,security_mask,(int)security_aid_result);
 #endif
     if(matching_ap && !associated && !security_pending) {
         ESP_LOGW(TAG,"station security evidence unsupported or mismatched");
