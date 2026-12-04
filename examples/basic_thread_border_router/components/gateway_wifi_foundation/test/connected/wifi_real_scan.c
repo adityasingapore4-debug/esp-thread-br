@@ -51,7 +51,7 @@ static bool s_validation_published;
 typedef struct {
     bool open, seen, invalid, required;
     uint8_t ssid[32], ssid_len, bssid[6];
-    uint16_t aid;
+    uint16_t live_aid; /* Bound by the first qualifying live sample, not by event->aid. */
     wifi_auth_mode_t authmode;
 } station_security_evidence_t;
 typedef enum {
@@ -75,7 +75,7 @@ static void security_evidence_connected(station_security_evidence_t *e,
 {
     if(!e->open || e->invalid) return;
     if(e->seen || !event || !event->ssid_len ||
-       event->ssid_len>sizeof(e->ssid) || !event->aid) {
+       event->ssid_len>sizeof(e->ssid)) {
         e->invalid=true;
         return;
     }
@@ -83,14 +83,16 @@ static void security_evidence_connected(station_security_evidence_t *e,
     e->ssid_len=event->ssid_len;
     memcpy(e->ssid,event->ssid,event->ssid_len);
     memcpy(e->bssid,event->bssid,sizeof(e->bssid));
-    e->aid=event->aid;
+    /* FC61 / pinned IDF: event AID has been zero or different from the
+     * live SDK AID despite valid association. It is not authority.
+     * The live sample binds its own nonzero AID under the station gate. */
     e->authmode=event->authmode;
 }
 /* Only the WPA3 + transition case uses this evidence; never infer the
  * negotiated method from an advertised AP authmode. A sample cannot use
  * a connected event received after sampling began. */
 static station_security_result_t security_evidence_sample(
-    const station_security_evidence_t *e, bool seen_before,
+    station_security_evidence_t *e, bool seen_before,
     bool matching_ap, const wifi_ap_record_t *ap, bool aid_ok, uint16_t aid,
     const uint8_t *ssid, uint8_t ssid_len, uint8_t mode)
 {
@@ -98,10 +100,15 @@ static station_security_result_t security_evidence_sample(
        mode!=2 || ap->authmode!=WIFI_AUTH_WPA2_WPA3_PSK)
         return SECURITY_REJECT;
     if(!seen_before || !e->seen) return SECURITY_PENDING;
-    if(!aid_ok || !aid || aid!=e->aid || e->authmode!=WIFI_AUTH_WPA3_PSK ||
+    if(!aid_ok || !aid || (e->live_aid && aid!=e->live_aid) ||
+       e->authmode!=WIFI_AUTH_WPA3_PSK ||
        e->ssid_len!=ssid_len || memcmp(e->ssid,ssid,ssid_len) ||
        memcmp(e->bssid,ap->bssid,sizeof(e->bssid)))
         return SECURITY_REJECT;
+    /* AID is a continuity observation within this reservation, not a
+     * globally unique attempt token. Event mode supplements the enforced
+     * WPA3/SAE/PMF configuration; it cannot establish live association. */
+    if(!e->live_aid) e->live_aid=aid;
     return SECURITY_MATCH;
 }
 static station_security_evidence_t s_security;
@@ -131,9 +138,9 @@ static void observation_disconnect(void *arg, esp_event_base_t base, int32_t id,
     portEXIT_CRITICAL(&s_station_gate);
 }
 #ifdef UN_ADR091_WIFI_SECURITY_DIAGNOSTICS
-/* Diagnostic-only event. No attempt authority is inferred from this callback:
- * the SDK event can be delayed, and its authmode semantics require HIL.
- * No identifiers, credentials or raw IEs are logged. */
+/* In diagnostic builds this logs mode only. In transition qualification
+ * it also supplies supplemental security evidence; no event alone grants
+ * attempt or persistence authority. No raw identifiers or secrets logged. */
 static void security_diagnostic_connected(void *arg, esp_event_base_t base,
                                           int32_t id, void *data)
 {
@@ -380,28 +387,36 @@ static void station_step(void)
          (w->candidate.mode==2 && ap.authmode==WIFI_AUTH_WPA3_PSK));
     bool security_pending=false;
 #ifdef UN_ADR091_WIFI_TRANSITION_QUALIFY
-    /* Configuration independently requires the WPA3 threshold, enabled SAE
-     * and PMF. The additional event/live-AID check is fail-closed and is
-     * used for transition APs only. Neither the event nor AID is a unique
-     * SDK attempt token; this is observed evidence within Addendum 02. */
+    /* The RAM configuration requires the WPA3 threshold, SAE support and
+     * mandatory PMF. Correlate event mode/SSID/BSSID with live association
+     * and a stable nonzero live AID; event AID is not reliable on FC61.
+     * Neither event nor AID proves complete driver event provenance. */
     uint16_t security_aid=0;
     bool security_aid_ok=matching_ap && w->candidate.mode==2 &&
         esp_wifi_sta_get_aid(&security_aid)==ESP_OK;
+    bool security_first_match=false, security_rejected=false;
     portENTER_CRITICAL(&s_station_gate);
     if(matching_ap && w->candidate.mode==2 && ap.authmode==WIFI_AUTH_WPA2_WPA3_PSK) {
         if(!s_security.required && s_station_status.associated) s_security.invalid=true;
         s_security.required=true;
     }
     if(s_security.required) {
+        bool first=!s_security.live_aid;
         station_security_result_t sr=security_evidence_sample(&s_security,security_seen_before,
             matching_ap,&ap,security_aid_ok,security_aid,w->candidate.ssid,
             w->candidate.ssid_len,w->candidate.mode);
         associated=sr==SECURITY_MATCH && disconnect_before==s_disconnect_sequence;
         security_pending=sr==SECURITY_PENDING && !s_station_status.associated &&
             disconnect_before==s_disconnect_sequence;
-        if(!associated && !security_pending) s_observer_invalid=true;
+        security_first_match=first && associated;
+        if(!associated && !security_pending) {
+            s_observer_invalid=true;
+            security_rejected=true;
+        }
     }
     portEXIT_CRITICAL(&s_station_gate);
+    if(security_first_match) ESP_LOGI(TAG,"R5 transition live evidence matched (owner admission required)");
+    if(security_rejected) ESP_LOGW(TAG,"R5 transition live evidence rejected");
 #endif
     if(matching_ap && !associated && !security_pending) {
         ESP_LOGW(TAG,"station security evidence unsupported or mismatched");
@@ -557,8 +572,8 @@ bool real_scan_start(void)
     if(err==ESP_OK) err=esp_wifi_start();
     if(err!=ESP_OK) { ESP_LOGE(TAG,"Wi-Fi startup failed: %s",esp_err_to_name(err)); return false; }
 #ifdef UN_ADR091_WIFI_SECURITY_DIAGNOSTICS
-    /* Process-lifetime observer; registration failure affects diagnostics
-     * only. No station attempt has been submitted at this point. */
+    /* Process-lifetime observer. Registration is mandatory only when
+     * transition evidence qualification is enabled. */
     esp_err_t diag_err=esp_event_handler_register(WIFI_EVENT,WIFI_EVENT_STA_CONNECTED,
                                                    security_diagnostic_connected,NULL);
     ESP_LOGI(TAG,"R5 connected observer result=%d",(int)diag_err);

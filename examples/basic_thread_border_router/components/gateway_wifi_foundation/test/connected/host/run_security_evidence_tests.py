@@ -39,10 +39,14 @@ int main(void) {
     security_evidence_connected(&e,&ev);
     assert(SAMPLE(false,true,true,4,2)==SECURITY_PENDING);
     assert(SAMPLE(true,true,true,4,2)==SECURITY_MATCH);
+    assert(e.live_aid==4);
+    assert(SAMPLE(true,true,true,4,2)==SECURITY_MATCH);
     assert(SAMPLE(true,true,true,4,1)==SECURITY_REJECT);
     assert(SAMPLE(true,false,true,4,2)==SECURITY_REJECT);
     assert(SAMPLE(true,true,false,4,2)==SECURITY_REJECT);
     assert(SAMPLE(true,true,true,5,2)==SECURITY_REJECT);
+    assert(SAMPLE(true,true,true,0,2)==SECURITY_REJECT);
+    assert(e.live_aid==4);
     ap.bssid[0]=2; assert(SAMPLE(true,true,true,4,2)==SECURITY_REJECT); ap.bssid[0]=1;
     ssid[0]='b'; assert(SAMPLE(true,true,true,4,2)==SECURITY_REJECT); ssid[0]='a';
     ap.authmode=WIFI_AUTH_WPA3_PSK; assert(SAMPLE(true,true,true,4,2)==SECURITY_REJECT);
@@ -54,6 +58,23 @@ int main(void) {
     security_evidence_disconnect(&e); assert(SAMPLE(true,true,true,4,2)==SECURITY_REJECT);
     security_evidence_close(&e); security_evidence_connected(&e,&ev); assert(!e.seen);
     security_evidence_begin(&e); assert(SAMPLE(false,true,true,4,2)==SECURITY_PENDING);
+    assert(e.live_aid==0);
+    /* Event AID unavailable or mismatched is not authority. First live
+       observation still requires all other event and AP matches. */
+    ev.aid=0; security_evidence_connected(&e,&ev);
+    assert(e.seen && !e.invalid && e.live_aid==0);
+    assert(SAMPLE(false,true,true,7,2)==SECURITY_PENDING && e.live_aid==0);
+    assert(SAMPLE(true,true,false,7,2)==SECURITY_REJECT && e.live_aid==0);
+    assert(SAMPLE(true,true,true,0,2)==SECURITY_REJECT && e.live_aid==0);
+    assert(SAMPLE(true,true,true,7,2)==SECURITY_MATCH && e.live_aid==7);
+    assert(SAMPLE(true,true,true,8,2)==SECURITY_REJECT && e.live_aid==7);
+    assert(SAMPLE(true,true,true,7,2)==SECURITY_MATCH);
+    security_evidence_disconnect(&e);
+    assert(SAMPLE(true,true,true,7,2)==SECURITY_REJECT);
+    security_evidence_close(&e); assert(e.live_aid==0);
+    security_evidence_begin(&e); ev.aid=99; security_evidence_connected(&e,&ev);
+    assert(SAMPLE(true,true,true,8,2)==SECURITY_MATCH && e.live_aid==8);
+    security_evidence_begin(&e);
     ev.authmode=WIFI_AUTH_WPA2_PSK; security_evidence_connected(&e,&ev);
     assert(SAMPLE(true,true,true,4,2)==SECURITY_REJECT);
     security_evidence_begin(&e); security_evidence_connected(&e,NULL);
