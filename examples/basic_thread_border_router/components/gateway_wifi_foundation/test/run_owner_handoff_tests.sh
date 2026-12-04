@@ -32,3 +32,10 @@ fi
     "$foundation/wifi_transaction.c" "$foundation/wifi_store.c" "$foundation/wifi_recovery.c" \
     "$foundation/test/test_owner_handoff.c" -o "$out/test_owner_handoff"
 "$out/test_owner_handoff"
+
+if [[ "${QUALIFICATION:-0}" == 1 ]]; then
+    "${CC:-cc}" "${flags[@]}" -ffunction-sections -fdata-sections -Wl,--gc-sections \
+        "${extra[@]}" "$foundation/wifi_codec.c" "$foundation/wifi_transaction.c" \
+        "$foundation/test/test_unsupported_ore.c" -o "$out/test_unsupported_ore"
+    "$out/test_unsupported_ore"
+fi

@@ -82,7 +82,7 @@ static bool wr(void *v,unsigned i,const uint8_t *p,size_t n)
 static bool ok(void *v) { (void)v; return true; }
 static uint64_t clock_ms(void *v) { return ((disk_t *)v)->time; }
 
-static void init(fixture_t *f)
+static void init_with_wpa3(fixture_t *f,bool wpa3_supported)
 {
     memset(f,0,sizeof(*f));
     current = (ble_carrier_lifetime_t){
@@ -98,13 +98,14 @@ static void init(fixture_t *f)
     assert(wifi_storage_init(&f->storage,io));
     assert(wifi_recovery_init(&f->recovery,&f->storage,1,
                               (wifi_recovery_policy_t){3,10000},hooks));
-    assert(wifi_tx_init(&f->tx,wifi_recovery_interface(&f->recovery)));
+    assert(wifi_tx_init_with_wpa3_support(&f->tx,wifi_recovery_interface(&f->recovery),wpa3_supported));
     assert(wifi_owner_handoff_init(&f->owner,&f->tx,&f->recovery));
 }
-static bool apply(fixture_t *f,uint8_t id,operation_context_t *op)
+static void init(fixture_t *f) { init_with_wpa3(f,true); }
+static bool apply_mode(fixture_t *f,uint8_t id,uint8_t mode,operation_context_t *op)
 {
     uint8_t p[36] = {1,3,0,0};
-    p[4] = id; p[20] = 1; p[21] = 4; p[22] = 8;
+    p[4] = id; p[20] = mode; p[21] = 4; p[22] = 8;
     memcpy(p+24,"TESTsynthetic",12);
     control_frame_parsed_t frame = {
         .version = CONTROL_FRAME_VERSION, .flags = CONTROL_FLAG_ACK_REQUIRED,
@@ -116,6 +117,8 @@ static bool apply(fixture_t *f,uint8_t id,operation_context_t *op)
     wifi_zero(p,sizeof(p));
     return queued;
 }
+static bool apply(fixture_t *f,uint8_t id,operation_context_t *op)
+{ return apply_mode(f,id,1u,op); }
 static void check_wiped(fixture_t *f)
 {
     const uint8_t *p = (const uint8_t *)&f->owner.pending;
@@ -538,8 +541,46 @@ static void test_guarded_promotion(void)
     assert(wifi_owner_handoff_step(&f.owner,NULL)==WIFI_OWNER_STEP_RECOVERY);
     assert(f.tx.state==WIFI_TX_COMMITTED && f.disk.writes==1u);
 }
+static void test_unsupported_capability(void)
+{
+    fixture_t f; init_with_wpa3(&f,false);
+    operation_context_t op={0};
+    wifi_owner_apply_result_t out;
+    assert(!apply_mode(&f,1,2,&op) && consumed==0);
+    grant=true;
+    assert(apply_mode(&f,1,2,&op) && !grant && consumed==1);
+    unsigned reads=f.disk.reads;
+    assert(wifi_owner_handoff_step(&f.owner,&out)==WIFI_OWNER_STEP_APPLY);
+    assert(out.result==WIFI_START_UNSUPPORTED && out.request_id==1);
+    assert(f.tx.state==WIFI_TX_IDLE && !f.tx.ticket && !f.tx.recent_count);
+    assert(!f.tx.generation && !f.disk.writes && f.disk.reads==reads);
+    wifi_owner_token_t token;
+    wifi_storage_job_t job;
+    assert(!wifi_owner_active_token(&f.owner,&token));
+    assert(!wifi_recovery_job(&f.recovery,&job));
+    check_wiped(&f);
+    assert(!apply_mode(&f,1,2,&op) && consumed==1);
+    /* A new authorized request can use the rejected ID; no phantom candidate. */
+    token=start(&f,1);
+    assert(f.tx.state==WIFI_TX_CONNECTING && f.tx.ticket==1 && consumed==2);
+    grant=true;
+    assert(!apply_mode(&f,2,2,&op) && !grant && consumed==3);
+    assert(op.admission==OPERATION_ADMISSION_STATUS_REJECTED_BUSY);
+    init_with_wpa3(&f,false);
+    grant=true; assert(apply_mode(&f,2,2,&op)); lost=true;
+    assert(wifi_owner_handoff_step(&f.owner,&out)==WIFI_OWNER_STEP_APPLY);
+    assert(out.result==WIFI_START_UNAVAILABLE && !f.tx.ticket);
+    check_wiped(&f);
+    init(&f);
+    grant=true; assert(apply_mode(&f,3,2,&op));
+    assert(wifi_owner_handoff_step(&f.owner,&out)==WIFI_OWNER_STEP_APPLY);
+    assert(out.result==WIFI_START_ACCEPTED && f.tx.candidate.mode==2);
+    check_wiped(&f);
+}
+
 int main(void)
 {
+    test_unsupported_capability();
     test_guarded_promotion();
 #ifdef UN_ADR091_COMMAND_QUALIFICATION
     test_local_scan();

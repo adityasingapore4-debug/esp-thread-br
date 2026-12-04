@@ -15,9 +15,11 @@ typedef enum { WIFI_CANCEL_ABORTED, WIFI_CANCEL_DURABLE, WIFI_CANCEL_UNKNOWN } w
 typedef struct { void *ctx; bool (*load)(void *,wifi_config_t *,uint32_t *); bool (*stage)(void *,const wifi_config_t *,uint32_t,const uint8_t[16],uint64_t); wifi_cancel_result_t (*cancel_commit)(void *); bool (*restore)(void *,const wifi_config_t *,uint32_t); void (*clear)(void *); bool (*restart)(void *); bool (*restore_async)(void *,const wifi_config_t *,uint32_t,const uint8_t[16],uint64_t); bool (*restore_checked)(void *,const uint8_t[16],uint32_t,uint64_t,bool); } wifi_store_t;
 typedef enum { WIFI_EVENT_ASSOCIATED, WIFI_EVENT_IP_READY, WIFI_EVENT_LINK_LOST, WIFI_EVENT_TIMEOUT, WIFI_EVENT_STABILITY_COMPLETE, WIFI_EVENT_PROMOTION_ADMIT, WIFI_EVENT_COMMIT_SUCCESS, WIFI_EVENT_COMMIT_FAILED, WIFI_EVENT_ROLLBACK_SUCCESS, WIFI_EVENT_ROLLBACK_FAILED, WIFI_EVENT_CARRIER_LOST, WIFI_EVENT_CANCEL, WIFI_EVENT_REBOOT } wifi_event_t;
 typedef enum { WIFI_TX_IDLE, WIFI_TX_CONNECTING, WIFI_TX_VALIDATING_IP, WIFI_TX_STABILITY, WIFI_TX_VALIDATED, WIFI_TX_COMMITTED, WIFI_TX_FAILED, WIFI_TX_CANCELLED, WIFI_TX_ROLLBACK, WIFI_TX_COMMITTING } wifi_tx_state_t;
-typedef struct { wifi_store_t store; wifi_config_t previous, candidate; uint8_t id[16], recent_ids[8][16], recent_count, recent_next, reason, deferred_reason; uint32_t generation; uint64_t started_ms, stable_ms, last_ms, ticket; wifi_tx_state_t state; bool previous_loaded, carrier_lost, boundary_unresolved; } wifi_tx_t;
+typedef struct { wifi_store_t store; wifi_config_t previous, candidate; uint8_t id[16], recent_ids[8][16], recent_count, recent_next, reason, deferred_reason; uint32_t generation; uint64_t started_ms, stable_ms, last_ms, ticket; wifi_tx_state_t state; bool previous_loaded, carrier_lost, boundary_unresolved, wpa3_unavailable; } wifi_tx_t;
 bool wifi_tx_init(wifi_tx_t *, wifi_store_t);
-typedef enum { WIFI_START_ACCEPTED, WIFI_START_UNAUTHORIZED, WIFI_START_BUSY, WIFI_START_DUPLICATE, WIFI_START_GENERATION_EXHAUSTED, WIFI_START_INVALID, WIFI_START_UNAVAILABLE } wifi_start_result_t;
+/* Boot-time capability, immutable for this instance. No scan-derived policy. */
+bool wifi_tx_init_with_wpa3_support(wifi_tx_t *, wifi_store_t, bool wpa3_supported);
+typedef enum { WIFI_START_ACCEPTED, WIFI_START_UNAUTHORIZED, WIFI_START_BUSY, WIFI_START_DUPLICATE, WIFI_START_GENERATION_EXHAUSTED, WIFI_START_INVALID, WIFI_START_UNAVAILABLE, WIFI_START_UNSUPPORTED } wifi_start_result_t;
 wifi_start_result_t wifi_tx_start_result(wifi_tx_t *, const wifi_request_t *, bool authorized, uint64_t now_ms);
 bool wifi_tx_start(wifi_tx_t *, const wifi_request_t *, bool authorized, uint64_t now_ms);
 bool wifi_tx_project(const wifi_tx_t *, uint8_t operation, wifi_response_t *);

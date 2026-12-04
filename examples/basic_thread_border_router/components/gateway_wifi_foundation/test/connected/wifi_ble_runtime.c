@@ -472,10 +472,17 @@ bool wifi_ble_runtime_start(void)
     wifi_store_io_t io = {&r->disk,read_slot,write_slot,ram_ok,ram_ok};
 #endif
     wifi_recovery_hooks_t hooks = {NULL,monotonic_ms,NULL};
+    /* Only a deterministic build capability is admission authority. Scan
+     * records are advisory and cannot establish the security of a future AP. */
+#if CONFIG_UN_GATEWAY_DEV_WIFI_REAL_APPLY && !CONFIG_ESP_WIFI_ENABLE_WPA3_SAE
+    const bool wpa3_supported=false;
+#else
+    const bool wpa3_supported=true;
+#endif
     if (!wifi_storage_init(&r->storage,io) ||
         !wifi_recovery_init(&r->recovery,&r->storage,1u,
                             (wifi_recovery_policy_t){3u,10000u},hooks) ||
-        !wifi_tx_init(&r->tx,wifi_recovery_interface(&r->recovery)) ||
+        !wifi_tx_init_with_wpa3_support(&r->tx,wifi_recovery_interface(&r->recovery),wpa3_supported) ||
         !wifi_recovery_seal_boot(&r->recovery) ||
         !wifi_owner_handoff_init(&r->owner,&r->tx,&r->recovery)) return false;
 #if CONFIG_UN_GATEWAY_DEV_WIFI_PERSISTENCE

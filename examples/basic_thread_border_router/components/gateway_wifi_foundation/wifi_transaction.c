@@ -5,7 +5,8 @@ static bool active(wifi_tx_state_t s) { return s==WIFI_TX_CONNECTING || s==WIFI_
 static void clear_candidate(wifi_tx_t *t) { wifi_zero(&t->candidate,sizeof(t->candidate)); t->store.clear(t->store.ctx); }
 static void rollback(wifi_tx_t *t, uint8_t reason) { t->reason=reason; t->state=WIFI_TX_ROLLBACK; clear_candidate(t); bool ok=t->store.restore_async ? t->store.restore_async(t->store.ctx,&t->previous,t->generation,t->id,t->ticket) : t->store.restore(t->store.ctx,&t->previous,t->generation); if(!ok) { t->reason=7; if(t->store.restore_async) t->boundary_unresolved=true; else t->state=WIFI_TX_FAILED; } }
 bool wifi_tx_rollback_ready(const wifi_tx_t *t) { return t && t->state==WIFI_TX_ROLLBACK && (!t->store.restore_async || (t->store.restore_checked && t->store.restore_checked(t->store.ctx,t->id,t->generation,t->ticket,false))); }
-bool wifi_tx_init(wifi_tx_t *t,wifi_store_t s) { if(!t || !s.load || !s.stage || !s.cancel_commit || !s.restore || !s.clear || !s.restart || (!!s.restore_async != !!s.restore_checked)) return false; memset(t,0,sizeof(*t)); t->store=s; t->previous_loaded=s.load(s.ctx,&t->previous,&t->generation); if(!t->previous_loaded) { wifi_zero(&t->previous,sizeof(t->previous)); return false; } return true; }
+bool wifi_tx_init_with_wpa3_support(wifi_tx_t *t,wifi_store_t s,bool wpa3_supported) { if(!t || !s.load || !s.stage || !s.cancel_commit || !s.restore || !s.clear || !s.restart || (!!s.restore_async != !!s.restore_checked)) return false; memset(t,0,sizeof(*t)); t->store=s; t->wpa3_unavailable=!wpa3_supported; t->previous_loaded=s.load(s.ctx,&t->previous,&t->generation); if(!t->previous_loaded) { wifi_zero(&t->previous,sizeof(t->previous)); return false; } return true; }
+bool wifi_tx_init(wifi_tx_t *t,wifi_store_t s) { return wifi_tx_init_with_wpa3_support(t,s,true); }
 wifi_start_result_t wifi_tx_start_result(wifi_tx_t *t,const wifi_request_t *r,bool authorized,uint64_t now) {
  if(!t || !r) return WIFI_START_INVALID;
  if(!authorized) return WIFI_START_UNAUTHORIZED;
@@ -17,6 +18,9 @@ wifi_start_result_t wifi_tx_start_result(wifi_tx_t *t,const wifi_request_t *r,bo
  if(r->op!=3 || !any || r->config.mode<1 || r->config.mode>2 || !r->config.ssid_len || r->config.ssid_len>32 || r->config.secret_len<8 || r->config.secret_len>63) return WIFI_START_INVALID;
  for(size_t i=0;i<r->config.ssid_len;i++) if(!r->config.ssid[i]) return WIFI_START_INVALID;
  for(size_t i=0;i<r->config.secret_len;i++) if(r->config.secret[i]<0x20 || r->config.secret[i]>0x7e) return WIFI_START_INVALID;
+ /* Canonical request already validated and authorized. A build-level lack
+  * of WPA3 capability must not allocate an attempt or mutate replay state. */
+ if(r->config.mode==2 && t->wpa3_unavailable) return WIFI_START_UNSUPPORTED;
  t->ticket++; memcpy(t->id,r->id,16); memcpy(t->recent_ids[t->recent_next],r->id,16);
  t->recent_next=(uint8_t)((t->recent_next+1u)%8u); if(t->recent_count<8) t->recent_count++;
  t->candidate=r->config; t->carrier_lost=false; t->boundary_unresolved=false; t->deferred_reason=0; t->started_ms=t->last_ms=now; t->reason=0; t->state=WIFI_TX_CONNECTING; return WIFI_START_ACCEPTED;

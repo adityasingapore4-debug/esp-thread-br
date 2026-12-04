@@ -86,6 +86,10 @@ static void start_result(wifi_owner_handoff_t *owner, const wifi_owner_apply_res
         authority = OPERATION_RESULT_AUTHORITY_ADMISSION;
         op.admission = OPERATION_ADMISSION_STATUS_AUTHORIZATION_FAILED;
         break;
+    case WIFI_START_UNSUPPORTED:
+        authority = OPERATION_RESULT_AUTHORITY_ADMISSION;
+        op.admission = OPERATION_ADMISSION_STATUS_UNSUPPORTED;
+        break;
     case WIFI_START_DUPLICATE:
         /* A rejected duplicate must not be represented as canonical
          * SERVICE_DUPLICATE success with a missing Apply body. */
