@@ -1,0 +1,3 @@
+# Universal Node Gateway example — BC-7
+
+Read root AGENTS.md and [local workflow](docs/PROJECT_WORKFLOW.md), plus the reviewed canonical ADRs and approved issue. Development only; preserve actual Gateway/Companion paths, firmware boundary, vendor ownership, exact FC61 dependencies, authorization, recovery and bounded resource usage. Shell-first; direct authorized hardware preferred, HIL MCP optional. Focused verification; never claim unrun tests. Do not write other repos or vendor code, flash/reset, merge, create branches or activate production features without explicit authorization. Post issue report, leave open for review.
