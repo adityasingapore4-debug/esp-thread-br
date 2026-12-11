@@ -45,7 +45,20 @@ static void rollback_complete(offline_wifi_service_t *s) {
     offline_rollback_token_t token, stale;
     assert(offline_wifi_rollback_token(s,&token)); stale=token; stale.epoch++;
     assert(!offline_wifi_rollback_complete(s,&stale,true));
+    /* A matching token is not proof of verified restoration. */
+    assert(!wifi_tx_rollback_ready(&s->tx));
+    assert(!offline_wifi_rollback_complete(s,&token,true));
+    assert(s->tx.state==WIFI_TX_ROLLBACK && s->tx.generation==token.generation);
+    assert(offline_wifi_work(s));
+    /* The owner must drain the worker result before completion. */
+    assert(!wifi_tx_rollback_ready(&s->tx));
+    assert(!offline_wifi_rollback_complete(s,&token,true));
+    offline_wifi_poll(s);
+    assert(wifi_tx_rollback_ready(&s->tx));
+    assert(!offline_wifi_rollback_complete(s,&stale,true));
+    assert(s->tx.state==WIFI_TX_ROLLBACK && s->tx.generation==token.generation);
     assert(offline_wifi_rollback_complete(s,&token,true));
+    assert(s->tx.generation==token.generation && !wifi_tx_rollback_ready(&s->tx));
     assert(!offline_wifi_rollback_complete(s,&token,true));
 }
 static void expect_tx(offline_wifi_service_t *s,uint8_t state) {
