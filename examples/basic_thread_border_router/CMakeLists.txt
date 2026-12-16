@@ -68,6 +68,7 @@ set(EXTRA_COMPONENT_DIRS
     "${UN_FIRMWARE_ROOT}/components/control_frame"
     "${UN_FIRMWARE_ROOT}/components/control_frame_response"
     "${UN_FIRMWARE_ROOT}/components/control_response_consumer"
+    "${UN_FIRMWARE_ROOT}/components/credential_exchange"
     "${UN_FIRMWARE_ROOT}/components/debug_utils"
     "${UN_FIRMWARE_ROOT}/components/device_attribute"
     "${UN_FIRMWARE_ROOT}/components/device_capability"
