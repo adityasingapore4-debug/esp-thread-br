@@ -82,7 +82,8 @@ static bool binding_complete(const ble_carrier_lifetime_t *b)
 {
     return b && b->ref.slot && b->ref.generation && b->secure_epoch &&
            b->local_session && b->local_binding_epoch &&
-           b->installation_lifetime && b->local_deadline_ms > b->local_created_ms;
+           b->installation_lifetime && local_session_window_valid(b->local_lifetime,
+               b->local_created_ms, b->local_deadline_ms);
 }
 static void clear_pending(wifi_owner_handoff_t *o)
 {
@@ -142,6 +143,7 @@ static bool same_binding(ble_carrier_lifetime_t a, ble_carrier_lifetime_t b)
     return same_ref(a.ref, b.ref) && a.secure_epoch == b.secure_epoch &&
         a.local_session == b.local_session && a.local_binding_epoch == b.local_binding_epoch &&
         a.installation_lifetime == b.installation_lifetime &&
+        a.local_lifetime == b.local_lifetime &&
         a.local_created_ms == b.local_created_ms && a.local_deadline_ms == b.local_deadline_ms;
 }
 #endif

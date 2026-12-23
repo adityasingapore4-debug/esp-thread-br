@@ -534,6 +534,9 @@ static void test_guarded_promotion(void)
     assert(wifi_owner_handoff_step(&f.owner,NULL)==WIFI_OWNER_STEP_EVENT);
     assert(f.tx.state==WIFI_TX_ROLLBACK && !f.disk.writes);
     init(&f); wifi_owner_set_promotion_guard(&f.owner,test_promotion_guard);
+    current.local_lifetime = LOCAL_SESSION_CONNECTION_BOUND;
+    current.local_deadline_ms = 0u;
+    f.disk.time = 900000u;
     token=start(&f,1); validate(&f,token); test_guard_result=WIFI_PROMOTION_ADMITTED;
     assert(wifi_owner_handoff_step(&f.owner,NULL)==WIFI_OWNER_STEP_PROMOTION);
     test_guard_result=WIFI_PROMOTION_INVALID;
