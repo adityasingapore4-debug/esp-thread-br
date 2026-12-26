@@ -1,5 +1,14 @@
 # OTBR Gateway — architecture reference
 
+## First-class Universal Node development — mandatory (2026-12-26)
+
+Follow the [canonical development workflow](https://github.com/adityasingapore4-debug/universal-node-architecture/blob/main/docs/PROJECT_WORKFLOW.md) and [owner decision #28](https://github.com/adityasingapore4-debug/universal-node-architecture/issues/28). ESP32-C6 (integrated radio) and actual ESP32-S3 OTBR (external Thread RCP) are first-class Universal Node configurations. Gateway is a capability extension, not a separate architectural platform. Common features must consider both from design through implementation and acceptance; reuse one implementation of shared services and preserve ADR-084 host/radio separation. Common-feature milestones require both actual builds at exact shared firmware pins and focused physical evidence where platform differences materially affect the feature. Impact-based verification for small changes; no automatic flash/reset or duplicate physical testing. Scope evidence honestly; C6-only PASS is not cross-platform PASS.
+
+Plan end-to-end features before decomposing work. Reconcile new decisions with frozen ADRs before implementation; report unresolved conflicts. Reopen accepted foundations only on concrete defects, changed requirements or material new evidence. Qualify each blocker by evidence and affected feature, and prefer the smallest safe solution using existing owners. Avoid repeated broad audits and speculative production machinery. Preserve explicit repository write scope, authentication, ownership, concurrency, durability and recovery. Earlier serial Gateway integration scheduling is superseded for common development; applicable activation and acceptance gates are not waived.
+
+Use the real `examples/basic_thread_border_router` target and the shared firmware dependency; Gateway integration must participate in common feature work, not wait for C6 completion. Additional Wi-Fi/Border Router/adapters must not own separate Registry, identity or credential authority.
+
+
 ## Development-only audit, implementation and validation policy (2026-12-11)
 
 The Universal Node platform is in active development. There are no production deployments, customer installations or customer-facing releases. Apply this development-stage perspective to every Codex audit, architecture assessment, implementation and validation task in firmware, OTBR Gateway and Flutter Companion unless the owner explicitly authorizes production/release work.
