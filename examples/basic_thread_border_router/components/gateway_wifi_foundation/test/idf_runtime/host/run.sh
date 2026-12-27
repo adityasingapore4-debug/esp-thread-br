@@ -1,4 +1,10 @@
 #!/usr/bin/env bash
+if [[ "${UN_VALIDATION_CAPTURE_ACTIVE:-0}" != 1 ]]; then
+    # The wrapper captures verbose tool output without changing the test command's status.
+    source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/../../../../../../../tools/validation_capture.sh"
+    validation_capture "$0" "$@"
+    exit $?
+fi
 set -euo pipefail
 cd "$(dirname "$0")/../../../../.."
 f=components/gateway_wifi_foundation
