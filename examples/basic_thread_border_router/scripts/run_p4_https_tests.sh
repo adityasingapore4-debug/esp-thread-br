@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
 if [[ "${UN_VALIDATION_CAPTURE_ACTIVE:-0}" != 1 ]]; then
     # The wrapper captures verbose tool output without changing the test command's status.
-    source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/../../../tools/validation_capture.sh"
+    if ! source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/../../../tools/validation_capture.sh" 2>/dev/null; then
+        printf 'FAIL %s command_exit=not_started validation_exit=125 reason=helper_source\n' "${0##*/}" >&2
+        exit 125
+    fi
     validation_capture "$0" "$@"
     exit $?
 fi
