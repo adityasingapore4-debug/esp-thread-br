@@ -35,6 +35,7 @@
 #include "driver/uart.h"
 #include "freertos/FreeRTOS.h"
 #include "dev_heap_diagnostics.h"
+#include "gateway_reset_only.h"
 
 #include "border_router_launch.h"
 #include "esp_br_web.h"
@@ -132,6 +133,39 @@ static esp_err_t start_canonical_commissioning_openthread(void)
         return ESP_FAIL;
     }
     ESP_LOGI(TAG, "G1C/G1D Spinel OpenThread instance ready (no auto-network)");
+    return ESP_OK;
+}
+
+/* DP2-B reset-only seam for the durable reset owner. This starts OTBR's
+ * configured single Spinel/RCP instance, clears only OpenThread-owned network
+ * persistence through the shared Thread owner, and deliberately never attaches
+ * normal Thread runtime, enables IP/Thread, joins, or publishes node state.
+ * Early reset-status dispatch is owned by the later DP2-C integration. */
+esp_err_t gateway_start_reset_only_external_rcp(void)
+{
+    const esp_openthread_config_t config = {
+        .netif_config = ESP_NETIF_DEFAULT_OPENTHREAD(),
+        .platform_config = {
+            .radio_config = ESP_OPENTHREAD_DEFAULT_RADIO_CONFIG(),
+            .host_config = ESP_OPENTHREAD_DEFAULT_HOST_CONFIG(),
+            .port_config = ESP_OPENTHREAD_DEFAULT_PORT_CONFIG(),
+        },
+    };
+    const esp_vfs_eventfd_config_t eventfd_config = {.max_fds = 2u};
+    ESP_RETURN_ON_ERROR(esp_vfs_eventfd_register(&eventfd_config), TAG,
+                        "reset-only OpenThread eventfd initialization failed");
+    ESP_RETURN_ON_ERROR(esp_netif_init(), TAG,
+                        "reset-only netif initialization failed");
+    esp_err_t result = esp_event_loop_create_default();
+    if (result != ESP_OK && result != ESP_ERR_INVALID_STATE) return result;
+    ESP_RETURN_ON_ERROR(esp_openthread_start(&config), TAG,
+                        "reset-only external-RCP OpenThread startup failed");
+    otInstance *instance = esp_openthread_get_instance();
+    if (instance == NULL ||
+        !thread_runtime_reset_only_cleanup_existing_instance(instance)) {
+        ESP_LOGE(TAG, "reset-only OpenThread persistent network cleanup failed");
+        return ESP_FAIL;
+    }
     return ESP_OK;
 }
 
