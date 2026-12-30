@@ -1,6 +1,6 @@
-idf_component_register(SRCS "esp_ot_br.c" "dev_heap_diagnostics.c"
+idf_component_register(SRCS "esp_ot_br.c" "gateway_reset_boot.c" "dev_heap_diagnostics.c"
                        INCLUDE_DIRS "."
-                       REQUIRES universal_node_gateway universal_node_cli provisioning_v2 p4_server_identity esp_ot_cli_extension mdns
+                       REQUIRES universal_node_gateway universal_node_cli provisioning_v2 system_reset p4_server_identity esp_ot_cli_extension mdns
                        PRIV_REQUIRES spiffs heap esp_wifi esp_rom gateway_wifi_synthetic_selftest
                        EMBED_TXTFILES ${project_dir}/server_certs/ca_cert.pem
                        )

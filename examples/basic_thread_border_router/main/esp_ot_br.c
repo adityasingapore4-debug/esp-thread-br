@@ -36,6 +36,8 @@
 #include "freertos/FreeRTOS.h"
 #include "dev_heap_diagnostics.h"
 #include "gateway_reset_only.h"
+#include "gateway_reset_boot.h"
+#include "gateway_wifi_reset_only.h"
 
 #include "border_router_launch.h"
 #include "esp_br_web.h"
@@ -54,6 +56,35 @@
 #include "openthread/thread.h"
 
 #define TAG "esp_ot_br"
+
+static bool s_reset_netif_ready;
+static bool s_reset_event_loop_ready;
+
+static esp_err_t reset_only_network_prerequisites(void)
+{
+    if (!s_reset_event_loop_ready) {
+        esp_err_t err = esp_event_loop_create_default();
+        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return err;
+        s_reset_event_loop_ready = true;
+    }
+    if (!s_reset_netif_ready) {
+        esp_err_t err = esp_netif_init();
+        if (err != ESP_OK) return err;
+        s_reset_netif_ready = true;
+    }
+    return ESP_OK;
+}
+
+static bool reset_only_wifi_cleanup(void)
+{
+    return reset_only_network_prerequisites() == ESP_OK &&
+           gateway_wifi_reset_only_early();
+}
+
+static bool reset_only_thread_cleanup(void)
+{
+    return gateway_start_reset_only_external_rcp() == ESP_OK;
+}
 
 extern const uint8_t server_cert_pem_start[] asm("_binary_ca_cert_pem_start");
 extern const uint8_t server_cert_pem_end[] asm("_binary_ca_cert_pem_end");
@@ -154,10 +185,8 @@ esp_err_t gateway_start_reset_only_external_rcp(void)
     const esp_vfs_eventfd_config_t eventfd_config = {.max_fds = 2u};
     ESP_RETURN_ON_ERROR(esp_vfs_eventfd_register(&eventfd_config), TAG,
                         "reset-only OpenThread eventfd initialization failed");
-    ESP_RETURN_ON_ERROR(esp_netif_init(), TAG,
-                        "reset-only netif initialization failed");
-    esp_err_t result = esp_event_loop_create_default();
-    if (result != ESP_OK && result != ESP_ERR_INVALID_STATE) return result;
+    ESP_RETURN_ON_ERROR(reset_only_network_prerequisites(), TAG,
+                        "reset-only network prerequisites failed");
     ESP_RETURN_ON_ERROR(esp_openthread_start(&config), TAG,
                         "reset-only external-RCP OpenThread startup failed");
     otInstance *instance = esp_openthread_get_instance();
@@ -220,11 +249,23 @@ void app_main(void)
             },
     };
     esp_rcp_update_config_t rcp_update_config = ESP_OPENTHREAD_RCP_UPDATE_CONFIG();
+#endif
+
+    esp_err_t nvs_result = nvs_flash_init();
+    if (nvs_result != ESP_OK) {
+        ESP_LOGE(TAG, "NVS initialization failed; preserving persistent state");
+        return;
+    }
+    if (!gateway_reset_boot_allows_normal(reset_only_wifi_cleanup,
+                                          reset_only_thread_cleanup)) {
+        return;
+    }
+
+#if CONFIG_UN_GATEWAY_G1A_ENABLE_PRODUCT_TRAFFIC
     ESP_ERROR_CHECK(esp_vfs_eventfd_register(&eventfd_config));
 #endif
 
     dev_heap_diagnostics_init();
-    ESP_ERROR_CHECK(nvs_flash_init());
     dev_heap_snapshot("after_nvs_init");
 
     /* ESP-IDF platform entropy is available after platform/NVS startup.

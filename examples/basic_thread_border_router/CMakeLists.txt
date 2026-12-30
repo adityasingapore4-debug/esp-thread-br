@@ -113,6 +113,7 @@ set(EXTRA_COMPONENT_DIRS
     "${UN_FIRMWARE_ROOT}/components/snapshot_publication_backend"
     "${UN_FIRMWARE_ROOT}/components/synchronization_protocol"
     "${UN_FIRMWARE_ROOT}/components/synchronization_router"
+    "${UN_FIRMWARE_ROOT}/components/system_reset"
     "${UN_FIRMWARE_ROOT}/components/system_state"
     "${UN_FIRMWARE_ROOT}/components/thread_commissioning"
     "${UN_FIRMWARE_ROOT}/components/thread_device_event_adapter"
