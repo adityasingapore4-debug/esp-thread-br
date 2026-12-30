@@ -95,4 +95,8 @@ bool wifi_recovery_deliver(wifi_recovery_t *, wifi_tx_t *, const wifi_storage_co
  * result; retains the FSM's pending exclusion, disables transaction projection
  * and retires the now-unneeded verification candidate. */
 bool wifi_recovery_retire_transaction(wifi_recovery_t *, wifi_tx_t *);
+/* Owner only, after closing ingress. Permanently revoke dispatch and discard
+ * transaction secrets once the storage worker has drained. False keeps the
+ * fence in place and requires the owner to retry after worker completion. */
+bool wifi_recovery_fence_for_reset(wifi_recovery_t *, wifi_tx_t *);
 #endif

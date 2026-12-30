@@ -34,6 +34,11 @@ for variant in locked synthetic real_dev; do
         "$foundation/wifi_store_nvs.c" "$foundation/test/test_nvs_adapter.c" \
         -o "$out_dir/nvs_$variant"
     "$out_dir/nvs_$variant"
+    if [[ $variant == locked ]]; then
+        for reset_case in empty populated erase commit readback; do
+            "$out_dir/nvs_$variant" "reset-$reset_case"
+        done
+    fi
     if [[ $variant != locked ]]; then "$out_dir/nvs_$variant" commit; fi
 done
 python3 "$foundation/test/test_vectors.py"

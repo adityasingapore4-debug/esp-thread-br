@@ -399,3 +399,17 @@ bool wifi_recovery_retire_transaction(wifi_recovery_t *c, wifi_tx_t *tx)
     tx->boundary_unresolved=true; tx->carrier_lost=true;
     return true;
 }
+
+
+/* Owner only. A RUNNING worker still owns its buffers and the backend.
+ * Poll acquires its DONE publication before retiring either of them. */
+bool wifi_recovery_fence_for_reset(wifi_recovery_t *c, wifi_tx_t *tx)
+{
+    if (!c || !c->initialized || !tx || tx->store.ctx != c) return false;
+    if (!c->restart_required) require_restart(c);
+    if (!c->retired) wifi_recovery_poll(c);
+    if (!wifi_recovery_retire_transaction(c, tx)) return false;
+    wifi_zero(&tx->previous, sizeof(tx->previous));
+    tx->previous_loaded = false;
+    return true;
+}

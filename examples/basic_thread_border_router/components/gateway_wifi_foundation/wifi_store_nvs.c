@@ -5,6 +5,8 @@ static const char *const keys[2]={"slot_a","slot_b"};
 /* One serialized storage worker. This latch belongs to the NVS lifetime, not
  * an adapter object. Do not clear it on handle close or adapter replacement. */
 static bool subsystem_uncertain;
+/* Cleanup is terminal for normal adapter operations in this boot. */
+static bool subsystem_reset_fenced;
 #if defined(WIFI_NVS_DISPOSABLE_HARDWARE_QUALIFICATION) && \
     (!defined(UN_ADR091_PHYSICAL_BLE_QUALIFICATION) || defined(WIFI_NVS_ISOLATED_SYNTHETIC_TEST))
 #error "Disposable hardware NVS requires the physical BLE qualification profile"
@@ -121,5 +123,55 @@ wifi_store_io_t wifi_nvs_boundary(wifi_nvs_adapter_t *a)
 bool wifi_nvs_restart_required(void *ctx)
 {
     const wifi_nvs_adapter_t *a=ctx;
-    return subsystem_uncertain || a->uncertain;
+    return subsystem_reset_fenced || subsystem_uncertain || a->uncertain;
+}
+
+
+/* Called by the serialized storage owner after draining its worker. Use a
+ * fresh handle because absence must also be established for corrupt blobs
+ * and keys of the wrong type. Never read credential bytes for verification. */
+bool wifi_nvs_reset_cleanup(wifi_nvs_adapter_t *adapter)
+{
+    if (!adapter) return false;
+    subsystem_reset_fenced = true;
+    wifi_nvs_close(adapter);
+    if (subsystem_uncertain) return false;
+
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open_from_partition(WIFI_STORE_PARTITION,
+        WIFI_STORE_NAMESPACE, NVS_READONLY, &handle);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return true;
+    if (err != ESP_OK) goto uncertain;
+    nvs_close(handle);
+
+    if (nvs_open_from_partition(WIFI_STORE_PARTITION, WIFI_STORE_NAMESPACE,
+                                NVS_READWRITE, &handle) != ESP_OK) goto uncertain;
+    bool erased = true;
+    for (unsigned i = 0; i < 2; ++i) {
+        err = nvs_erase_key(handle, keys[i]);
+        if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
+            erased = false;
+            break;
+        }
+    }
+    if (erased) erased = nvs_commit(handle) == ESP_OK;
+    nvs_close(handle);
+    if (!erased) goto uncertain;
+
+    err = nvs_open_from_partition(WIFI_STORE_PARTITION, WIFI_STORE_NAMESPACE,
+                                  NVS_READONLY, &handle);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return true;
+    if (err != ESP_OK) goto uncertain;
+    bool absent = true;
+    for (unsigned i = 0; i < 2; ++i) {
+        nvs_type_t type;
+        if (nvs_find_key(handle, keys[i], &type) != ESP_ERR_NVS_NOT_FOUND)
+            absent = false;
+    }
+    nvs_close(handle);
+    if (absent) return true;
+
+uncertain:
+    adapter->uncertain = subsystem_uncertain = true;
+    return false;
 }

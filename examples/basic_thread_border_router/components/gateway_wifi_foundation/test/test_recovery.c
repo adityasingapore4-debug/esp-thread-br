@@ -650,8 +650,69 @@ static void idle_restart_admission(void)
     CHECK(wifi_recovery_retire_transaction(&c,&tx));
     puts("idle FSM cannot admit a candidate during recovery or restart-required: PASS");
 }
+static void reset_fences_queued_promotion(void)
+{
+    mock_t m={0};
+    wifi_storage_t storage;
+    wifi_recovery_t recovery={0};
+    wifi_tx_t tx;
+    setup(&m,&storage,&recovery);
+    CHECK(wifi_tx_init(&tx,wifi_recovery_interface(&recovery)));
+    wifi_config_t candidate=config(9);
+    uint8_t id[16]={1};
+    CHECK(tx.store.stage(tx.store.ctx,&candidate,1,id,1));
+    wifi_storage_job_t stale;
+    CHECK(wifi_recovery_job(&recovery,&stale));
+    tx.candidate=candidate;
+    tx.previous=candidate;
+    CHECK(wifi_recovery_fence_for_reset(&recovery,&tx));
+    CHECK(!wifi_recovery_worker_run(&recovery,&stale) && !m.writes);
+    CHECK(!wifi_recovery_job(&recovery,&stale));
+    CHECK(zero(&tx.candidate,sizeof(tx.candidate)));
+    CHECK(zero(&tx.previous,sizeof(tx.previous)) && !tx.previous_loaded);
+    CHECK(zero(&storage.candidate,sizeof(storage.candidate)));
+    CHECK(wifi_recovery_fence_for_reset(&recovery,&tx));
+}
+
+static void reset_drains_running_promotion(void)
+{
+    mock_t m={0};
+    wifi_storage_t storage;
+    wifi_recovery_t recovery={0};
+    wifi_tx_t tx;
+    setup(&m,&storage,&recovery);
+    wifi_storage_job_t job=begin_tx(&m,&recovery,&tx);
+    gate_t gate={PTHREAD_MUTEX_INITIALIZER,PTHREAD_COND_INITIALIZER,false,false};
+    m.gate=&gate;
+    thread_arg_t arg={&recovery,job,false};
+    pthread_t thread;
+    CHECK(!pthread_create(&thread,NULL,thread_run,&arg));
+    CHECK(!pthread_mutex_lock(&gate.mutex));
+    while (!gate.entered) CHECK(!pthread_cond_wait(&gate.cond,&gate.mutex));
+    CHECK(!pthread_mutex_unlock(&gate.mutex));
+
+    CHECK(!wifi_recovery_fence_for_reset(&recovery,&tx));
+    CHECK(!wifi_recovery_status(&recovery).quiescent);
+    CHECK(rejects_new(&recovery));
+    CHECK(!pthread_mutex_lock(&gate.mutex));
+    gate.release=true;
+    CHECK(!pthread_cond_signal(&gate.cond));
+    CHECK(!pthread_mutex_unlock(&gate.mutex));
+    CHECK(!pthread_join(thread,NULL) && arg.ran);
+
+    CHECK(wifi_recovery_fence_for_reset(&recovery,&tx));
+    CHECK(wifi_recovery_status(&recovery).quiescent);
+    CHECK(!wifi_recovery_worker_run(&recovery,&job));
+    CHECK(zero(&storage.candidate,sizeof(storage.candidate)));
+    CHECK(zero(&tx.candidate,sizeof(tx.candidate)) && !tx.previous_loaded);
+    CHECK(!pthread_cond_destroy(&gate.cond));
+    CHECK(!pthread_mutex_destroy(&gate.mutex));
+}
+
 int main(void)
 {
+    reset_fences_queued_promotion();
+    reset_drains_running_promotion();
     queued_cancel(); recovery_matrix(); bounded_recovery(); deadlines();
     queued_restart_and_epoch(); running_restart(); uncertainty_and_actual_boot();
     boot_selection_and_failures(); normal_completion(); worker_publication_reload_failure(); ownership_and_pre_gate();

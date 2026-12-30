@@ -9,10 +9,34 @@ static size_t blob_size=28, available=100;
 static uint8_t read_blob[WIFI_STORE_RECORD_MAX];
 #endif
 static nvs_open_mode_t mode;
+static bool reset_fixture, slots[2];
+static unsigned erases;
+static esp_err_t erase_error;
+
+esp_err_t nvs_erase_key(nvs_handle_t h, const char *key)
+{
+    assert(reset_fixture && h == 1 && mode == NVS_READWRITE);
+    assert(!strcmp(key, "slot_a") || !strcmp(key, "slot_b"));
+    unsigned slot = !strcmp(key, "slot_b");
+    erases++;
+    if (erase_error && slot == 1) return erase_error;
+    if (!slots[slot]) return ESP_ERR_NVS_NOT_FOUND;
+    slots[slot] = false;
+    return ESP_OK;
+}
+
 esp_err_t nvs_open_from_partition(const char *p, const char *ns, nvs_open_mode_t m, nvs_handle_t *h)
 {
     assert(!strcmp(p,"nvs") && !strcmp(ns,"gw_wifi"));
     opens++; mode=m; *h=1; return open_error;
+}
+esp_err_t nvs_find_key(nvs_handle_t h, const char *key, nvs_type_t *type)
+{
+    assert(reset_fixture && h == 1 && type && mode == NVS_READONLY);
+    assert(!strcmp(key, "slot_a") || !strcmp(key, "slot_b"));
+    if (read_error) return read_error;
+    *type = 0;
+    return slots[!strcmp(key, "slot_b")] ? ESP_OK : ESP_ERR_NVS_NOT_FOUND;
 }
 void nvs_close(nvs_handle_t h) { assert(h==1); closes++; }
 esp_err_t nvs_get_blob(nvs_handle_t h, const char *key, void *p, size_t *n)
@@ -41,6 +65,24 @@ esp_err_t nvs_commit(nvs_handle_t h) { assert(h==1); commits++; return commit_er
 int main(int argc, char **argv)
 {
     wifi_nvs_adapter_t a; wifi_store_io_t io=wifi_nvs_boundary(&a);
+    if (argc > 1 && !strncmp(argv[1], "reset-", 6)) {
+        reset_fixture = true;
+        slots[0] = slots[1] = strcmp(argv[1], "reset-empty") != 0;
+        if (!strcmp(argv[1], "reset-erase")) erase_error = ESP_ERR_NVS_REMOVE_FAILED;
+        if (!strcmp(argv[1], "reset-commit")) commit_error = 99;
+        if (!strcmp(argv[1], "reset-readback")) read_error = ESP_ERR_NVS_TYPE_MISMATCH;
+        bool success = !strcmp(argv[1], "reset-empty") || !strcmp(argv[1], "reset-populated");
+        assert(wifi_nvs_reset_cleanup(&a) == success);
+        assert(erases == 2 && !io.reopen(io.ctx));
+        if (success) {
+            assert(!slots[0] && !slots[1]);
+            assert(wifi_nvs_reset_cleanup(&a));
+        } else {
+            assert(!wifi_nvs_reset_cleanup(&a) && erases == 2);
+        }
+        puts("PASS Wi-Fi slot cleanup and terminal storage fence");
+        return 0;
+    }
     uint8_t bytes[WIFI_STORE_RECORD_MAX]={0}; size_t n=0;
     assert(!opens && io.reopen(io.ctx)); assert(mode==NVS_READONLY);
     assert(io.read(io.ctx,0,bytes,sizeof(bytes),&n)==WIFI_IO_OK && n==28);
