@@ -11,7 +11,9 @@ bool real_scan_submit(real_scan_token_t token);
 bool real_scan_receive(real_scan_result_t *result);
 /* Factory-reset owner only. Admission closes immediately; the existing radio
  * worker drains queued/running scan and association work before SDK cleanup. */
-bool real_radio_reset_begin(void);
+typedef enum { REAL_RESET_WAIT, REAL_RESET_ACTIVE, REAL_RESET_ABSENT,
+               REAL_RESET_FAILED } real_reset_start_t;
+real_reset_start_t real_radio_reset_begin(void);
 bool real_radio_reset_quiescent(void);
 bool real_radio_reset_failed(void);
 /* Called only after quiescence, or on early reset boot before radio startup.

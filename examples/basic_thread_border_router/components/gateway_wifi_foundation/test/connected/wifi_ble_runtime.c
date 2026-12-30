@@ -100,6 +100,7 @@ bool wifi_ble_factory_reset_begin(void)
 bool wifi_ble_factory_reset_early(void)
 {
     if (s_start_attempted || s_started) return false;
+    if (real_radio_reset_begin()!=REAL_RESET_ABSENT) return false;
     wifi_nvs_adapter_t nvs;
     (void)wifi_nvs_boundary(&nvs);
     if (!real_radio_reset_driver() || !wifi_nvs_reset_cleanup(&nvs) ||
@@ -463,7 +464,13 @@ static void factory_reset_step(runtime_t *r)
         return;
     }
     if (s_reset_stage==0u) {
-        s_reset_radio_active=real_radio_reset_begin();
+        real_reset_start_t start=real_radio_reset_begin();
+        if (start==REAL_RESET_WAIT) return;
+        if (start==REAL_RESET_FAILED) {
+            set_reset_status(WIFI_BLE_RESET_FAILED);
+            return;
+        }
+        s_reset_radio_active=start==REAL_RESET_ACTIVE;
         s_reset_stage=1u;
     }
     if (s_reset_stage==1u) {

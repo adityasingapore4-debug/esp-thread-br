@@ -27,6 +27,10 @@ static real_station_config_t s_station_config;
 static real_station_status_t s_station_status;
 static bool s_station_busy, s_station_stop, s_radio_fenced;
 static bool s_reset_requested, s_reset_quiescent, s_reset_failed;
+typedef enum { RADIO_NOT_STARTED, RADIO_STARTING, RADIO_ACTIVE, RADIO_FAILED } radio_life_t;
+static radio_life_t s_radio_life;
+static unsigned s_submit_inflight;
+static uint32_t s_submit_serial;
 static esp_netif_t *s_sta;
 #if !LWIP_NETIF_EXT_STATUS_CALLBACK
 #error "ADR-091 requires lwIP extended netif callbacks"
@@ -495,33 +499,44 @@ static void radio_fence(void)
     portEXIT_CRITICAL(&s_station_gate);
 }
 
+static bool reset_worker_step(void)
+{
+    portENTER_CRITICAL(&s_station_gate);
+    bool resetting=s_reset_requested;
+    portEXIT_CRITICAL(&s_station_gate);
+    if (!resetting) return false;
+    if (s_worker.phase==STATION_OBSERVE) station_cleanup();
+    else if (s_worker.phase==STATION_DISCONNECT) station_step();
+    portENTER_CRITICAL(&s_station_gate);
+    uint32_t before=s_submit_serial;
+    portEXIT_CRITICAL(&s_station_gate);
+    radio_job_t dropped;
+    real_scan_result_t old_result;
+    while (xQueueReceive(s_jobs,&dropped,0)==pdTRUE)
+        wipe(&dropped,sizeof(dropped));
+    while (xQueueReceive(s_results,&old_result,0)==pdTRUE)
+        wipe(&old_result,sizeof(old_result));
+    if (s_worker.phase==STATION_IDLE) {
+        portENTER_CRITICAL(&s_station_gate);
+        if (!s_submit_inflight && before==s_submit_serial) {
+            s_reset_failed |= s_station_busy && s_station_status.finished &&
+                              !s_station_status.cleanup_ok;
+            wipe(&s_station_config,sizeof(s_station_config));
+            s_station_busy=false;
+            memset(&s_station_status,0,sizeof(s_station_status));
+            s_reset_quiescent=true;
+        }
+        portEXIT_CRITICAL(&s_station_gate);
+    }
+    return true;
+}
+
 static void scan_worker(void *unused)
 {
     (void)unused;
     BLE_STACK_DIAG("scan_worker_start","wifi_scan");
     for (;;) {
-        portENTER_CRITICAL(&s_station_gate);
-        bool resetting=s_reset_requested;
-        portEXIT_CRITICAL(&s_station_gate);
-        if (resetting) {
-            if (s_worker.phase==STATION_OBSERVE) station_cleanup();
-            else if (s_worker.phase==STATION_DISCONNECT) station_step();
-            radio_job_t dropped;
-            real_scan_result_t old_result;
-            while (xQueueReceive(s_jobs,&dropped,0)==pdTRUE)
-                wipe(&dropped,sizeof(dropped));
-            while (xQueueReceive(s_results,&old_result,0)==pdTRUE)
-                wipe(&old_result,sizeof(old_result));
-            if (s_worker.phase==STATION_IDLE) {
-                portENTER_CRITICAL(&s_station_gate);
-                s_reset_failed |= s_station_busy && s_station_status.finished &&
-                                  !s_station_status.cleanup_ok;
-                wipe(&s_station_config,sizeof(s_station_config));
-                s_station_busy=false;
-                memset(&s_station_status,0,sizeof(s_station_status));
-                s_reset_quiescent=true;
-                portEXIT_CRITICAL(&s_station_gate);
-            }
+        if (reset_worker_step()) {
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
@@ -587,17 +602,22 @@ static void scan_worker(void *unused)
 }
 bool real_scan_start(void)
 {
-    if(ready()) return false;
+    portENTER_CRITICAL(&s_station_gate);
+    if(s_radio_life!=RADIO_NOT_STARTED || s_reset_requested) {
+        portEXIT_CRITICAL(&s_station_gate); return false;
+    }
+    s_radio_life=RADIO_STARTING;
+    portEXIT_CRITICAL(&s_station_gate);
     /* The canonical Thread startup already initialized esp_netif and the
      * default event loop. Never use legacy helper, reconnect or saved config. */
     s_sta=esp_netif_create_default_wifi_sta();
-    if(!s_sta) return false;
+    if(!s_sta) goto startup_failed;
     wifi_init_config_t config=WIFI_INIT_CONFIG_DEFAULT();
     esp_err_t err=esp_wifi_init(&config);
     if(err==ESP_OK) err=esp_wifi_set_storage(WIFI_STORAGE_RAM);
     if(err==ESP_OK) err=esp_wifi_set_mode(WIFI_MODE_STA);
     if(err==ESP_OK) err=esp_wifi_start();
-    if(err!=ESP_OK) { ESP_LOGE(TAG,"Wi-Fi startup failed: %s",esp_err_to_name(err)); return false; }
+    if(err!=ESP_OK) { ESP_LOGE(TAG,"Wi-Fi startup failed: %s",esp_err_to_name(err)); goto startup_failed; }
 #ifdef UN_ADR091_WIFI_SECURITY_DIAGNOSTICS
     /* Process-lifetime observer. Registration is mandatory only when
      * transition evidence qualification is enabled. */
@@ -605,31 +625,42 @@ bool real_scan_start(void)
                                                    security_diagnostic_connected,NULL);
     ESP_LOGI(TAG,"R5 connected observer result=%d",(int)diag_err);
 #ifdef UN_ADR091_WIFI_TRANSITION_QUALIFY
-    if(diag_err!=ESP_OK) return false;
+    if(diag_err!=ESP_OK) goto startup_failed;
 #endif
 #endif
     s_jobs=xQueueCreate(1u,sizeof(radio_job_t));
     s_results=xQueueCreate(1u,sizeof(real_scan_result_t));
-    if(!s_jobs || !s_results) return false;
-    if(xTaskCreate(scan_worker,"adr091_scan",REAL_SCAN_WORKER_STACK_BYTES,NULL,4,NULL)!=pdPASS) return false;
+    if(!s_jobs || !s_results) goto startup_failed;
+    if(xTaskCreate(scan_worker,"adr091_scan",REAL_SCAN_WORKER_STACK_BYTES,NULL,4,NULL)!=pdPASS) goto startup_failed;
     portENTER_CRITICAL(&s_ready_gate);
     s_started=true;
     portEXIT_CRITICAL(&s_ready_gate);
+    portENTER_CRITICAL(&s_station_gate);
+    s_radio_life=RADIO_ACTIVE;
+    portEXIT_CRITICAL(&s_station_gate);
     BLE_STACK_DIAG("scan_radio_started","app_main");
     ESP_LOGI(TAG,"DEV scan-only Wi-Fi started; driver storage RAM");
     return true;
+startup_failed:
+    portENTER_CRITICAL(&s_station_gate);
+    s_radio_life=RADIO_FAILED;
+    s_radio_fenced=true;
+    portEXIT_CRITICAL(&s_station_gate);
+    return false;
 }
 
-bool real_radio_reset_begin(void)
+real_reset_start_t real_radio_reset_begin(void)
 {
-    if (!ready()) return false;
     portENTER_CRITICAL(&s_station_gate);
     s_radio_fenced=true;
     s_reset_requested=true;
     s_station_stop=true;
-    wipe(&s_station_config,sizeof(s_station_config));
+    radio_life_t life=s_radio_life;
+    if (life==RADIO_NOT_STARTED) s_reset_quiescent=true;
     portEXIT_CRITICAL(&s_station_gate);
-    return true;
+    if (life==RADIO_NOT_STARTED) return REAL_RESET_ABSENT;
+    if (life==RADIO_STARTING) return REAL_RESET_WAIT;
+    return life==RADIO_ACTIVE ? REAL_RESET_ACTIVE : REAL_RESET_FAILED;
 }
 bool real_radio_reset_quiescent(void)
 {
@@ -675,9 +706,13 @@ bool real_radio_reset_driver(void)
 {
     /* No radio worker may use the SDK after its quiescence acknowledgement.
      * Early reset boot initializes the driver without starting it. */
-    bool active=ready();
-    if (active && (!real_radio_reset_quiescent() || real_radio_reset_failed()))
-        return false;
+    portENTER_CRITICAL(&s_station_gate);
+    radio_life_t life=s_radio_life;
+    bool allowed=s_reset_requested && s_reset_quiescent && !s_reset_failed &&
+                 !s_submit_inflight && (life==RADIO_ACTIVE || life==RADIO_NOT_STARTED);
+    portEXIT_CRITICAL(&s_station_gate);
+    if (!allowed) return false;
+    bool active=life==RADIO_ACTIVE;
     const wifi_reset_driver_ops_t ops={NULL,reset_driver_init,reset_driver_stop,
         reset_driver_flash,reset_driver_restore,reset_driver_deinit,reset_driver_read};
     /* Reset leaves the driver stopped/uninitialized. Normal startup reapplies
@@ -687,8 +722,20 @@ bool real_radio_reset_driver(void)
 bool real_scan_submit(real_scan_token_t token)
 {
     radio_job_t job={.station=false,.scan=token};
-    portENTER_CRITICAL(&s_station_gate); bool busy=s_radio_fenced || (s_station_busy && !(s_station_status.maintenance && s_station_status.ip_ready && !s_station_status.failed && !s_station_status.finished)); portEXIT_CRITICAL(&s_station_gate);
-    return !busy && ready() && token.epoch && token.serial && xQueueSend(s_jobs,&job,0)==pdTRUE;
+    if (!ready() || !token.epoch || !token.serial) return false;
+    portENTER_CRITICAL(&s_station_gate);
+    bool admitted=!s_radio_fenced && s_radio_life==RADIO_ACTIVE &&
+        !(s_station_busy && !(s_station_status.maintenance && s_station_status.ip_ready &&
+                              !s_station_status.failed && !s_station_status.finished));
+    if (admitted) ++s_submit_inflight;
+    portEXIT_CRITICAL(&s_station_gate);
+    if (!admitted) return false;
+    bool sent=xQueueSend(s_jobs,&job,0)==pdTRUE;
+    portENTER_CRITICAL(&s_station_gate);
+    ++s_submit_serial;
+    --s_submit_inflight;
+    portEXIT_CRITICAL(&s_station_gate);
+    return sent;
 }
 bool real_scan_receive(real_scan_result_t *out)
 {
@@ -699,16 +746,21 @@ static bool submit_station(real_station_token_t token,const real_station_config_
 {
     if(!ready() || !config || (!maintenance && (!token.epoch || !token.ticket)) || !config->ssid_len || config->ssid_len>32 || config->secret_len<8 || config->secret_len>63 || (config->mode!=1 && config->mode!=2)) return false;
     portENTER_CRITICAL(&s_station_gate);
-    if(s_station_busy || s_radio_fenced) { portEXIT_CRITICAL(&s_station_gate); return false; }
+    if(s_station_busy || s_radio_fenced || s_radio_life!=RADIO_ACTIVE) { portEXIT_CRITICAL(&s_station_gate); return false; }
+    ++s_submit_inflight;
     s_station_busy=true; s_station_stop=false; s_observer_armed=false; s_observer_invalid=false;
     s_observed_since_us=0; s_sample_start_us=0; s_sample_end_us=0;
     s_final_request_us=0; s_validation_published=false;
     s_station_status=(real_station_status_t){.token=token,.maintenance=maintenance}; s_station_config=*config;
     portEXIT_CRITICAL(&s_station_gate);
     radio_job_t job={.station=true};
-    if(xQueueSend(s_jobs,&job,0)==pdTRUE) return true;
-    portENTER_CRITICAL(&s_station_gate); wipe(&s_station_config,sizeof(s_station_config)); s_station_busy=false; portEXIT_CRITICAL(&s_station_gate);
-    return false;
+    bool sent=xQueueSend(s_jobs,&job,0)==pdTRUE;
+    portENTER_CRITICAL(&s_station_gate);
+    ++s_submit_serial;
+    --s_submit_inflight;
+    if(!sent) { wipe(&s_station_config,sizeof(s_station_config)); s_station_busy=false; }
+    portEXIT_CRITICAL(&s_station_gate);
+    return sent;
 }
 bool real_station_submit(real_station_token_t token,const real_station_config_t *config)
 { return submit_station(token,config,false); }
