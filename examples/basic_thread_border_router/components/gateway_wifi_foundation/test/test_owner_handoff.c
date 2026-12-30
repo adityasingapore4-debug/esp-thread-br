@@ -581,8 +581,27 @@ static void test_unsupported_capability(void)
     check_wiped(&f);
 }
 
+static void test_factory_reset_retirement(void)
+{
+    fixture_t f; init(&f);
+    operation_context_t op={0};
+    grant=true;
+    assert(apply(&f,1,&op));
+    assert(!wifi_owner_handoff_fence_for_reset(&f.owner));
+    wifi_owner_handoff_close(&f.owner);
+    assert(wifi_owner_handoff_fence_for_reset(&f.owner));
+    assert(f.owner.shutdown_complete);
+    check_wiped(&f);
+    assert(!f.tx.previous_loaded);
+    assert(f.recovery.restart_required);
+    grant=true;
+    assert(!apply(&f,2,&op));
+    assert(wifi_owner_handoff_fence_for_reset(&f.owner));
+}
+
 int main(void)
 {
+    test_factory_reset_retirement();
     test_unsupported_capability();
     test_guarded_promotion();
 #ifdef UN_ADR091_COMMAND_QUALIFICATION

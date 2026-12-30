@@ -21,7 +21,8 @@ if(CONFIG_UN_GATEWAY_DEV_WIFI_BLE_QUALIFICATION)
     if(CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN)
         target_sources(${COMPONENT_LIB} PRIVATE
             "${foundation}/test/connected/wifi_real_scan.c"
-            "${foundation}/wifi_store_nvs.c")
+            "${foundation}/wifi_store_nvs.c"
+            "${foundation}/wifi_reset_driver.c")
     endif()
     if(CONFIG_UN_GATEWAY_DEV_WIFI_PERSISTENCE)
         target_compile_definitions(${COMPONENT_LIB} PRIVATE WIFI_NVS_REAL_DEVELOPMENT_PERSISTENCE=1)

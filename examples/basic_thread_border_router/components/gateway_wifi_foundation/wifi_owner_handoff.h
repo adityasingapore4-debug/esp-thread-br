@@ -173,4 +173,7 @@ wifi_owner_step_t wifi_owner_handoff_step(wifi_owner_handoff_t *, wifi_owner_app
  * reboot recovery. External producer/worker join and radio teardown remain
  * the runtime's responsibility, not implied by this status. */
 void wifi_owner_handoff_close(wifi_owner_handoff_t *);
+/* Owner only, after radio quiescence. Waits for any pre-close producer and
+ * the storage worker, then retires all owner/transaction secrets. */
+bool wifi_owner_handoff_fence_for_reset(wifi_owner_handoff_t *);
 #endif

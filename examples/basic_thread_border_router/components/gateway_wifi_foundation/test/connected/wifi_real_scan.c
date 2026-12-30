@@ -1,4 +1,5 @@
 #include "wifi_real_scan.h"
+#include "wifi_reset_driver.h"
 #include "ble_stack_diagnostics.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
@@ -14,8 +15,8 @@
 #include "freertos/task.h"
 #include <string.h>
 
-#if !CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN || CONFIG_ESP_WIFI_NVS_ENABLED || CONFIG_OPENTHREAD_CLI_WIFI || CONFIG_UN_GATEWAY_DEV_P4_AUTH_PREPARE
-#error "Real scan requires the development profile, disabled Wi-Fi NVS, legacy Wi-Fi CLI, and P4 preparation"
+#if !CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN || CONFIG_UN_GATEWAY_DEV_P4_AUTH_PREPARE
+#error "Real scan requires the development profile without P4 preparation"
 #endif
 #define REAL_SCAN_WORKER_STACK_BYTES 4096u
 static const char *TAG="adr091_real_scan";
@@ -25,6 +26,7 @@ static portMUX_TYPE s_station_gate=portMUX_INITIALIZER_UNLOCKED;
 static real_station_config_t s_station_config;
 static real_station_status_t s_station_status;
 static bool s_station_busy, s_station_stop, s_radio_fenced;
+static bool s_reset_requested, s_reset_quiescent, s_reset_failed;
 static esp_netif_t *s_sta;
 #if !LWIP_NETIF_EXT_STATUS_CALLBACK
 #error "ADR-091 requires lwIP extended netif callbacks"
@@ -498,6 +500,31 @@ static void scan_worker(void *unused)
     (void)unused;
     BLE_STACK_DIAG("scan_worker_start","wifi_scan");
     for (;;) {
+        portENTER_CRITICAL(&s_station_gate);
+        bool resetting=s_reset_requested;
+        portEXIT_CRITICAL(&s_station_gate);
+        if (resetting) {
+            if (s_worker.phase==STATION_OBSERVE) station_cleanup();
+            else if (s_worker.phase==STATION_DISCONNECT) station_step();
+            radio_job_t dropped;
+            real_scan_result_t old_result;
+            while (xQueueReceive(s_jobs,&dropped,0)==pdTRUE)
+                wipe(&dropped,sizeof(dropped));
+            while (xQueueReceive(s_results,&old_result,0)==pdTRUE)
+                wipe(&old_result,sizeof(old_result));
+            if (s_worker.phase==STATION_IDLE) {
+                portENTER_CRITICAL(&s_station_gate);
+                s_reset_failed |= s_station_busy && s_station_status.finished &&
+                                  !s_station_status.cleanup_ok;
+                wipe(&s_station_config,sizeof(s_station_config));
+                s_station_busy=false;
+                memset(&s_station_status,0,sizeof(s_station_status));
+                s_reset_quiescent=true;
+                portEXIT_CRITICAL(&s_station_gate);
+            }
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
         real_scan_result_t out={0};
         radio_job_t job;
         if(xQueueReceive(s_jobs,&job,pdMS_TO_TICKS(250))!=pdTRUE) { station_step(); continue; }
@@ -591,6 +618,71 @@ bool real_scan_start(void)
     BLE_STACK_DIAG("scan_radio_started","app_main");
     ESP_LOGI(TAG,"DEV scan-only Wi-Fi started; driver storage RAM");
     return true;
+}
+
+bool real_radio_reset_begin(void)
+{
+    if (!ready()) return false;
+    portENTER_CRITICAL(&s_station_gate);
+    s_radio_fenced=true;
+    s_reset_requested=true;
+    s_station_stop=true;
+    wipe(&s_station_config,sizeof(s_station_config));
+    portEXIT_CRITICAL(&s_station_gate);
+    return true;
+}
+bool real_radio_reset_quiescent(void)
+{
+    portENTER_CRITICAL(&s_station_gate);
+    bool done=s_reset_requested && s_reset_quiescent;
+    portEXIT_CRITICAL(&s_station_gate);
+    return done;
+}
+bool real_radio_reset_failed(void)
+{
+    portENTER_CRITICAL(&s_station_gate);
+    bool failed=s_reset_failed;
+    portEXIT_CRITICAL(&s_station_gate);
+    return failed;
+}
+static bool reset_driver_init(void *unused)
+{
+    (void)unused;
+    wifi_init_config_t init=WIFI_INIT_CONFIG_DEFAULT();
+    return esp_wifi_init(&init)==ESP_OK;
+}
+static bool reset_driver_stop(void *unused)
+{ (void)unused; return esp_wifi_stop()==ESP_OK; }
+static bool reset_driver_flash(void *unused)
+{ (void)unused; return esp_wifi_set_storage(WIFI_STORAGE_FLASH)==ESP_OK; }
+static bool reset_driver_restore(void *unused)
+{ (void)unused; return esp_wifi_restore()==ESP_OK; }
+static bool reset_driver_deinit(void *unused)
+{ (void)unused; return esp_wifi_deinit()==ESP_OK; }
+static bool reset_driver_read(void *unused,uint8_t ssid[32],uint8_t password[64])
+{
+    (void)unused;
+    wifi_config_t config={0};
+    bool ok=esp_wifi_get_config(WIFI_IF_STA,&config)==ESP_OK;
+    if(ok) {
+        memcpy(ssid,config.sta.ssid,32u);
+        memcpy(password,config.sta.password,64u);
+    }
+    wipe(&config,sizeof(config));
+    return ok;
+}
+bool real_radio_reset_driver(void)
+{
+    /* No radio worker may use the SDK after its quiescence acknowledgement.
+     * Early reset boot initializes the driver without starting it. */
+    bool active=ready();
+    if (active && (!real_radio_reset_quiescent() || real_radio_reset_failed()))
+        return false;
+    const wifi_reset_driver_ops_t ops={NULL,reset_driver_init,reset_driver_stop,
+        reset_driver_flash,reset_driver_restore,reset_driver_deinit,reset_driver_read};
+    /* Reset leaves the driver stopped/uninitialized. Normal startup reapplies
+     * RAM-only storage and STA mode in real_scan_start(). */
+    return wifi_reset_driver_cleanup(&ops,active);
 }
 bool real_scan_submit(real_scan_token_t token)
 {

@@ -44,4 +44,7 @@ for variant in locked synthetic real_dev; do
     fi
     if [[ $variant != locked ]]; then "$out_dir/nvs_$variant" commit; fi
 done
+cc "${flags[@]}" "$foundation/wifi_reset_driver.c" \
+    "$foundation/test/test_reset_driver.c" -o "$out_dir/test_reset_driver"
+"$out_dir/test_reset_driver"
 python3 "$foundation/test/test_vectors.py"

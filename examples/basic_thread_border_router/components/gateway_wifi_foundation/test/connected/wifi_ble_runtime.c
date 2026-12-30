@@ -63,6 +63,50 @@ typedef struct {
 } runtime_t;
 static runtime_t s_runtime;
 static bool s_started;
+static bool s_start_attempted;
+static uint64_t monotonic_ms(void *ctx);
+#if CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN
+static portMUX_TYPE s_reset_gate=portMUX_INITIALIZER_UNLOCKED;
+static wifi_ble_reset_status_t s_reset_status=WIFI_BLE_RESET_IDLE;
+static unsigned s_reset_stage;
+static uint64_t s_reset_started_ms;
+static bool s_reset_radio_active;
+static void set_reset_status(wifi_ble_reset_status_t status)
+{
+    portENTER_CRITICAL(&s_reset_gate);
+    s_reset_status=status;
+    portEXIT_CRITICAL(&s_reset_gate);
+}
+wifi_ble_reset_status_t wifi_ble_factory_reset_status(void)
+{
+    portENTER_CRITICAL(&s_reset_gate);
+    wifi_ble_reset_status_t status=s_reset_status;
+    portEXIT_CRITICAL(&s_reset_gate);
+    return status;
+}
+bool wifi_ble_factory_reset_begin(void)
+{
+    if (!s_started) return false;
+    wifi_owner_handoff_close(&s_runtime.owner);
+    portENTER_CRITICAL(&s_reset_gate);
+    if (s_reset_status==WIFI_BLE_RESET_IDLE) {
+        s_reset_status=WIFI_BLE_RESET_PENDING;
+        s_reset_started_ms=monotonic_ms(NULL);
+    }
+    bool ok=s_reset_status!=WIFI_BLE_RESET_FAILED;
+    portEXIT_CRITICAL(&s_reset_gate);
+    return ok;
+}
+bool wifi_ble_factory_reset_early(void)
+{
+    if (s_start_attempted || s_started) return false;
+    wifi_nvs_adapter_t nvs;
+    (void)wifi_nvs_boundary(&nvs);
+    if (!real_radio_reset_driver() || !wifi_nvs_reset_cleanup(&nvs) ||
+        !wifi_nvs_reset_legacy_cli_cleanup(&nvs)) return false;
+    return true;
+}
+#endif
 static uint64_t monotonic_ms(void *ctx) { (void)ctx; return (uint64_t)esp_timer_get_time()/1000u; }
 #if !CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN
 static wifi_io_result_t read_slot(void *ctx,unsigned slot,uint8_t *p,size_t cap,size_t *n)
@@ -411,6 +455,47 @@ static void storage_worker(void *arg)
             (void)wifi_recovery_worker_run(&r->recovery,&job);
     }
 }
+#if CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN
+static void factory_reset_step(runtime_t *r)
+{
+    if (s_reset_stage<3u && monotonic_ms(NULL)-s_reset_started_ms>30000u) {
+        set_reset_status(WIFI_BLE_RESET_FAILED);
+        return;
+    }
+    if (s_reset_stage==0u) {
+        s_reset_radio_active=real_radio_reset_begin();
+        s_reset_stage=1u;
+    }
+    if (s_reset_stage==1u) {
+        if (s_reset_radio_active && !real_radio_reset_quiescent()) return;
+        if (s_reset_radio_active && real_radio_reset_failed()) {
+            set_reset_status(WIFI_BLE_RESET_FAILED);
+            return;
+        }
+        s_reset_stage=2u;
+    }
+    if (s_reset_stage==2u) {
+        if (!wifi_owner_handoff_fence_for_reset(&r->owner)) return;
+        s_reset_stage=3u;
+    }
+    if (s_reset_stage==3u) {
+        if (!real_radio_reset_driver()) {
+            set_reset_status(WIFI_BLE_RESET_FAILED);
+            return;
+        }
+        s_reset_stage=4u;
+    }
+    if (s_reset_stage==4u) {
+        if (!wifi_nvs_reset_cleanup(&r->nvs) ||
+            !wifi_nvs_reset_legacy_cli_cleanup(&r->nvs)) {
+            set_reset_status(WIFI_BLE_RESET_FAILED);
+            return;
+        }
+        s_reset_stage=5u;
+        set_reset_status(WIFI_BLE_RESET_COMPLETE);
+    }
+}
+#endif
 static void owner_task(void *arg)
 {
     runtime_t *r = arg;
@@ -418,6 +503,14 @@ static void owner_task(void *arg)
     if (!period) period = 1u;
     BLE_STACK_DIAG("gateway_owner_start", "gateway_owner");
     for (;;) {
+#if CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN
+        wifi_ble_reset_status_t reset=wifi_ble_factory_reset_status();
+        if (reset!=WIFI_BLE_RESET_IDLE) {
+            if (reset==WIFI_BLE_RESET_PENDING) factory_reset_step(r);
+            vTaskDelay(period);
+            continue;
+        }
+#endif
 #if CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN && CONFIG_UN_GATEWAY_DEV_WIFI_REAL_APPLY
         /* Only committed maintenance is allowed to supply status flags. */
         real_station_status_t committed_status={0};
@@ -465,6 +558,7 @@ static void owner_task(void *arg)
 bool wifi_ble_runtime_start(void)
 {
     if (s_started) return false;
+    s_start_attempted = true;
     runtime_t *r = &s_runtime;
 #if CONFIG_UN_GATEWAY_DEV_WIFI_REAL_SCAN
     wifi_store_io_t io = wifi_nvs_boundary(&r->nvs);

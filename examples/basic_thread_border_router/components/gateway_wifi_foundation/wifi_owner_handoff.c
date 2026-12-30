@@ -740,6 +740,29 @@ void wifi_owner_handoff_close(wifi_owner_handoff_t *o)
     if (o) atomic_fetch_or_explicit(&o->control, CLOSED, memory_order_acq_rel);
 }
 
+bool wifi_owner_handoff_fence_for_reset(wifi_owner_handoff_t *o)
+{
+    if (!o || !o->tx || !o->recovery || !(state(o) & CLOSED)) return false;
+    unsigned s=state(o);
+    if ((s & SLOT_MASK)==FILLING || (s & SLOT_MASK)==STARTING ||
+        (s & SLOT_MASK)==CLEARING || (s & EVENT_FILLING) ||
+        (s & OWNER_ACTION)) return false;
+    if (!wifi_recovery_fence_for_reset(o->recovery,o->tx)) return false;
+    clear_pending(o);
+    memset(&o->pending_binding,0,sizeof(o->pending_binding));
+#ifdef UN_ADR091_COMMAND_QUALIFICATION
+    wifi_zero(&o->local_request,sizeof(o->local_request));
+    wifi_zero(&o->scan,sizeof(o->scan));
+#endif
+    wifi_zero(&o->event,sizeof(o->event));
+    wifi_zero(&o->binding,sizeof(o->binding));
+    wifi_zero(&o->token,sizeof(o->token));
+    o->binding_valid=false;
+    atomic_store_explicit(&o->control,CLOSED,memory_order_release);
+    o->shutdown_complete=true;
+    return true;
+}
+
 static wifi_owner_step_t shutdown_step(wifi_owner_handoff_t *o)
 {
     if (o->shutdown_complete) return WIFI_OWNER_STEP_SHUTDOWN;

@@ -42,14 +42,13 @@ config UN_GATEWAY_DEV_WIFI_BLE_QUALIFICATION
 config UN_GATEWAY_DEV_WIFI_REAL_SCAN
     bool "Real Wi-Fi scan qualification (development only)"
     depends on UN_GATEWAY_DEV_WIFI_BLE_QUALIFICATION
-    depends on !ESP_WIFI_NVS_ENABLED
-    depends on !OPENTHREAD_CLI_WIFI
     depends on !UN_GATEWAY_DEV_P4_AUTH_PREPARE
     default n
     help
         Replaces only the synthetic scan with an actual blocking SDK scan on
-        a dedicated worker. Apply is rejected; no station connection or Wi-Fi
-        credential write is permitted. Never enable in a release image.
+        the existing radio worker. The retired CLI cannot admit credentials.
+        The driver selects RAM storage before configuration. Apply is rejected
+        unless separately enabled. Never enable in a release image.
 
 config UN_GATEWAY_DEV_WIFI_REAL_APPLY
     bool "Authenticated real Wi-Fi Apply (development only)"
