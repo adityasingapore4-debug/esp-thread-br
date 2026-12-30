@@ -12,10 +12,22 @@ static nvs_open_mode_t mode;
 static bool reset_fixture, slots[2];
 static unsigned erases;
 static esp_err_t erase_error;
+static bool legacy_namespace, legacy_slots[2], unrelated_key = true;
+static esp_err_t legacy_error;
+static esp_err_t legacy_read_error;
 
 esp_err_t nvs_erase_key(nvs_handle_t h, const char *key)
 {
     assert(reset_fixture && h == 1 && mode == NVS_READWRITE);
+    if (legacy_namespace) {
+        assert(!strcmp(key, "ssid") || !strcmp(key, "password"));
+        unsigned slot = !strcmp(key, "password");
+        erases++;
+        if (legacy_error && slot == 1) return legacy_error;
+        if (!legacy_slots[slot]) return ESP_ERR_NVS_NOT_FOUND;
+        legacy_slots[slot] = false;
+        return ESP_OK;
+    }
     assert(!strcmp(key, "slot_a") || !strcmp(key, "slot_b"));
     unsigned slot = !strcmp(key, "slot_b");
     erases++;
@@ -27,12 +39,20 @@ esp_err_t nvs_erase_key(nvs_handle_t h, const char *key)
 
 esp_err_t nvs_open_from_partition(const char *p, const char *ns, nvs_open_mode_t m, nvs_handle_t *h)
 {
-    assert(!strcmp(p,"nvs") && !strcmp(ns,"gw_wifi"));
+    assert(!strcmp(p,"nvs"));
+    legacy_namespace = !strcmp(ns,"wifi_config");
+    assert(legacy_namespace || !strcmp(ns,"gw_wifi"));
     opens++; mode=m; *h=1; return open_error;
 }
 esp_err_t nvs_find_key(nvs_handle_t h, const char *key, nvs_type_t *type)
 {
     assert(reset_fixture && h == 1 && type && mode == NVS_READONLY);
+    if (legacy_namespace) {
+        assert(!strcmp(key, "ssid") || !strcmp(key, "password"));
+        if (legacy_read_error) return legacy_read_error;
+        *type = 0;
+        return legacy_slots[!strcmp(key, "password")] ? ESP_OK : ESP_ERR_NVS_NOT_FOUND;
+    }
     assert(!strcmp(key, "slot_a") || !strcmp(key, "slot_b"));
     if (read_error) return read_error;
     *type = 0;
@@ -68,6 +88,7 @@ int main(int argc, char **argv)
     if (argc > 1 && !strncmp(argv[1], "reset-", 6)) {
         reset_fixture = true;
         slots[0] = slots[1] = strcmp(argv[1], "reset-empty") != 0;
+        legacy_slots[0] = legacy_slots[1] = true;
         if (!strcmp(argv[1], "reset-erase")) erase_error = ESP_ERR_NVS_REMOVE_FAILED;
         if (!strcmp(argv[1], "reset-commit")) commit_error = 99;
         if (!strcmp(argv[1], "reset-readback")) read_error = ESP_ERR_NVS_TYPE_MISMATCH;
@@ -77,10 +98,29 @@ int main(int argc, char **argv)
         if (success) {
             assert(!slots[0] && !slots[1]);
             assert(wifi_nvs_reset_cleanup(&a));
+            assert(wifi_nvs_reset_legacy_cli_cleanup(&a));
+            assert(!legacy_slots[0] && !legacy_slots[1] && unrelated_key);
+            assert(wifi_nvs_reset_legacy_cli_cleanup(&a));
         } else {
             assert(!wifi_nvs_reset_cleanup(&a) && erases == 2);
         }
         puts("PASS Wi-Fi slot cleanup and terminal storage fence");
+        return 0;
+    }
+    if (argc > 1 && !strncmp(argv[1], "legacy-", 7)) {
+        reset_fixture = true;
+        legacy_slots[0] = legacy_slots[1] = strcmp(argv[1], "legacy-empty") != 0;
+        assert(wifi_nvs_reset_cleanup(&a));
+        erases = 0;
+        if (!strcmp(argv[1], "legacy-erase")) legacy_error = ESP_ERR_NVS_REMOVE_FAILED;
+        if (!strcmp(argv[1], "legacy-commit")) commit_error = 99;
+        if (!strcmp(argv[1], "legacy-readback")) legacy_read_error = ESP_ERR_NVS_TYPE_MISMATCH;
+        bool success = !strcmp(argv[1], "legacy-populated") ||
+                       !strcmp(argv[1], "legacy-empty");
+        assert(wifi_nvs_reset_legacy_cli_cleanup(&a) == success);
+        assert(erases == 2 && unrelated_key && !io.reopen(io.ctx));
+        if (!success) assert(!wifi_nvs_reset_legacy_cli_cleanup(&a));
+        puts("PASS legacy CLI key retirement");
         return 0;
     }
     uint8_t bytes[WIFI_STORE_RECORD_MAX]={0}; size_t n=0;

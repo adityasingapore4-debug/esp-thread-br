@@ -15,6 +15,9 @@ void wifi_nvs_close(wifi_nvs_adapter_t *);
  * adapter operations for the boot and removes only the two owned slot keys.
  * An uncertain outcome requires a fresh NVS lifetime before retrying. */
 bool wifi_nvs_reset_cleanup(wifi_nvs_adapter_t *);
+/* Only after wifi_nvs_reset_cleanup has fenced normal storage. Retires the
+ * historical CLI ssid/password keys without erasing other wifi_config data. */
+bool wifi_nvs_reset_legacy_cli_cleanup(wifi_nvs_adapter_t *);
 /* Read only after worker quiescence, or on that same worker. Uncertainty is
  * also latched for the process/NVS lifetime; replacing an adapter cannot clear
  * it. Only the existing external NVS owner initializes storage on actual boot. */

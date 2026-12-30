@@ -175,3 +175,47 @@ uncertain:
     adapter->uncertain = subsystem_uncertain = true;
     return false;
 }
+
+bool wifi_nvs_reset_legacy_cli_cleanup(wifi_nvs_adapter_t *adapter)
+{
+    if (!adapter || !subsystem_reset_fenced || subsystem_uncertain) return false;
+    static const char *const legacy_keys[2] = {"ssid", "password"};
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open_from_partition(WIFI_STORE_PARTITION,
+                                              "wifi_config", NVS_READONLY, &handle);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return true;
+    if (err != ESP_OK) goto uncertain;
+    nvs_close(handle);
+
+    err = nvs_open_from_partition(WIFI_STORE_PARTITION,
+                                  "wifi_config", NVS_READWRITE, &handle);
+    if (err != ESP_OK) goto uncertain;
+    bool erased = true;
+    for (unsigned i = 0; i < 2; ++i) {
+        err = nvs_erase_key(handle, legacy_keys[i]);
+        if (err != ESP_OK && err != ESP_ERR_NVS_NOT_FOUND) {
+            erased = false;
+            break;
+        }
+    }
+    if (erased) erased = nvs_commit(handle) == ESP_OK;
+    nvs_close(handle);
+    if (!erased) goto uncertain;
+
+    err = nvs_open_from_partition(WIFI_STORE_PARTITION,
+                                  "wifi_config", NVS_READONLY, &handle);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return true;
+    if (err != ESP_OK) goto uncertain;
+    bool absent = true;
+    for (unsigned i = 0; i < 2; ++i) {
+        nvs_type_t type;
+        if (nvs_find_key(handle, legacy_keys[i], &type) != ESP_ERR_NVS_NOT_FOUND)
+            absent = false;
+    }
+    nvs_close(handle);
+    if (absent) return true;
+
+uncertain:
+    adapter->uncertain = subsystem_uncertain = true;
+    return false;
+}
